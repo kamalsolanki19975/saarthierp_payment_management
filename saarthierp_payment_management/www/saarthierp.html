@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+	<meta charset="utf-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+	<meta name="robots" content="noindex, nofollow">
+	<meta name="color-scheme" content="light dark">
+	<meta name="csrf-token" id="sx-csrf" content="{{ csrf_token }}">
+	<title>SaarthiERP Payments</title>
+	<link rel="icon" type="image/png" href="/assets/saarthierp_payment_management/images/saarthierp-favicon.png">
+	<link rel="apple-touch-icon" href="/assets/saarthierp_payment_management/images/saarthierp-favicon.png">
+	{# No inline script or style anywhere on this page: it is served with a strict Content-Security-Policy. #}
+	<script src="/assets/saarthierp_payment_management/js/saarthierp_theme_init.js?v={{ app_version }}"></script>
+	{{ include_style('saarthierp_app.bundle.css') }}
+</head>
+<body class="sx-body">
+	<div id="sx-root" aria-live="polite"><noscript>SaarthiERP needs JavaScript.</noscript></div>
+	<script type="application/json" id="sx-boot">{{ boot_json | safe }}</script>
+	{{ include_script('saarthierp_app.bundle.js') }}
+</body>
+</html>

@@ -1,0 +1,32 @@
+{
+ "content": null,
+ "creation": "2026-11-18 12:00:00.000000",
+ "docstatus": 0,
+ "doctype": "Page",
+ "idx": 0,
+ "modified": "2026-11-18 12:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "SaarthiERP Payment Management",
+ "name": "payment-management",
+ "owner": "Administrator",
+ "page_name": "payment-management",
+ "roles": [
+  {
+   "role": "SaarthiERP Payment Creator"
+  },
+  {
+   "role": "SaarthiERP Payment Verifier"
+  },
+  {
+   "role": "SaarthiERP Payment Approver"
+  },
+  {
+   "role": "SaarthiERP Platform Super Admin"
+  }
+ ],
+ "script": null,
+ "standard": "Yes",
+ "style": null,
+ "system_page": 0,
+ "title": "Payment Management"
+}

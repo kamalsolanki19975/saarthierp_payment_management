@@ -1,0 +1,194 @@
+{
+ "actions": [],
+ "allow_import": 0,
+ "allow_rename": 0,
+ "autoname": "hash",
+ "creation": "2026-11-18 04:45:00.000000",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "field_order": [
+  "payment_entry",
+  "workflow_state",
+  "company",
+  "event_type",
+  "from_state",
+  "to_state",
+  "column_break_actor",
+  "actor",
+  "event_time",
+  "cycle",
+  "section_details",
+  "comment",
+  "reason",
+  "changed_fields",
+  "metadata",
+  "section_request",
+  "idempotency_key",
+  "request_hash"
+ ],
+ "fields": [
+  {
+   "fieldname": "payment_entry",
+   "fieldtype": "Link",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Payment Entry",
+   "options": "Payment Entry",
+   "read_only": 1,
+   "reqd": 1,
+   "search_index": 1
+  },
+  {
+   "fieldname": "workflow_state",
+   "fieldtype": "Link",
+   "label": "Workflow State",
+   "options": "SaarthiERP Payment Workflow State",
+   "read_only": 1,
+   "reqd": 1,
+   "search_index": 1
+  },
+  {
+   "description": "The payment's company at the time of the event (historical context).",
+   "fieldname": "company",
+   "fieldtype": "Link",
+   "in_standard_filter": 1,
+   "label": "Company",
+   "options": "Company",
+   "read_only": 1,
+   "reqd": 1,
+   "search_index": 1
+  },
+  {
+   "fieldname": "event_type",
+   "fieldtype": "Select",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Event Type",
+   "options": "submit_for_verification\nverify\nrouted_to_approval\nreturn\napprove\nreject\nretry_submission\nsubmission_blocked\nsubmission_failed\nsubmission_succeeded\npayment_edited\nworkflow_reset\nsubmitted_outside_workflow\ncancelled\ncompany_changed\nworkflow_closed\nsubmission_correction",
+   "read_only": 1,
+   "reqd": 1
+  },
+  {
+   "fieldname": "from_state",
+   "fieldtype": "Select",
+   "label": "From State",
+   "options": "\nDraft\nPending Verification\nVerification Completed\nReturned by Verifier\nPending Approval\nApproved\nRejected by Approver\nAccounting Submission Failed\nSubmitted\nCancelled\nClosed - Not Eligible",
+   "read_only": 1
+  },
+  {
+   "fieldname": "to_state",
+   "fieldtype": "Select",
+   "in_list_view": 1,
+   "label": "To State",
+   "options": "\nDraft\nPending Verification\nVerification Completed\nReturned by Verifier\nPending Approval\nApproved\nRejected by Approver\nAccounting Submission Failed\nSubmitted\nCancelled\nClosed - Not Eligible",
+   "read_only": 1
+  },
+  {
+   "fieldname": "column_break_actor",
+   "fieldtype": "Column Break",
+   "label": ""
+  },
+  {
+   "fieldname": "actor",
+   "fieldtype": "Link",
+   "in_list_view": 1,
+   "label": "Actor",
+   "options": "User",
+   "read_only": 1,
+   "reqd": 1,
+   "search_index": 1
+  },
+  {
+   "fieldname": "event_time",
+   "fieldtype": "Datetime",
+   "in_list_view": 1,
+   "label": "Event Time",
+   "read_only": 1,
+   "reqd": 1,
+   "search_index": 1
+  },
+  {
+   "default": "0",
+   "fieldname": "cycle",
+   "fieldtype": "Int",
+   "label": "Review Cycle",
+   "non_negative": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "section_details",
+   "fieldtype": "Section Break",
+   "label": "Details"
+  },
+  {
+   "fieldname": "comment",
+   "fieldtype": "Small Text",
+   "label": "Comment",
+   "read_only": 1
+  },
+  {
+   "fieldname": "reason",
+   "fieldtype": "Small Text",
+   "label": "Reason",
+   "read_only": 1
+  },
+  {
+   "description": "Names of changed Payment Entry fields (no values).",
+   "fieldname": "changed_fields",
+   "fieldtype": "Code",
+   "label": "Changed Fields",
+   "options": "JSON",
+   "read_only": 1
+  },
+  {
+   "fieldname": "metadata",
+   "fieldtype": "Code",
+   "label": "Metadata",
+   "options": "JSON",
+   "read_only": 1
+  },
+  {
+   "fieldname": "section_request",
+   "fieldtype": "Section Break",
+   "label": "Request"
+  },
+  {
+   "fieldname": "idempotency_key",
+   "fieldtype": "Data",
+   "label": "Idempotency Key",
+   "length": 64,
+   "read_only": 1,
+   "unique": 1
+  },
+  {
+   "fieldname": "request_hash",
+   "fieldtype": "Data",
+   "label": "Request Hash",
+   "length": 64,
+   "read_only": 1
+  }
+ ],
+ "in_create": 1,
+ "index_web_pages_for_search": 0,
+ "links": [],
+ "modified": "2026-11-18 19:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "SaarthiERP Payment Management",
+ "name": "SaarthiERP Payment Workflow Audit Log",
+ "naming_rule": "Random",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "export": 1,
+   "print": 0,
+   "read": 1,
+   "report": 1,
+   "role": "System Manager"
+  }
+ ],
+ "row_format": "Dynamic",
+ "sort_field": "event_time",
+ "sort_order": "DESC",
+ "states": [],
+ "track_changes": 0
+}

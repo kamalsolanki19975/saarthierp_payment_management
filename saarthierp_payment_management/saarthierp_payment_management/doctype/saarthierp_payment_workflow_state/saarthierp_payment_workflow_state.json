@@ -1,0 +1,390 @@
+{
+ "actions": [],
+ "allow_import": 0,
+ "allow_rename": 0,
+ "autoname": "field:payment_entry",
+ "creation": "2026-11-18 04:45:00.000000",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "field_order": [
+  "section_reference",
+  "payment_entry",
+  "company",
+  "column_break_ref",
+  "stage",
+  "version",
+  "cycle",
+  "section_creator",
+  "creator",
+  "submitted_by",
+  "column_break_creator",
+  "last_submitted_on",
+  "stage_entered_on",
+  "last_reset_on",
+  "section_verification",
+  "verification_status",
+  "verifier",
+  "verified_on",
+  "verification_comment",
+  "column_break_verification",
+  "returned_by",
+  "returned_on",
+  "return_reason",
+  "section_approval",
+  "approval_status",
+  "approver",
+  "approved_on",
+  "approval_comment",
+  "column_break_approval",
+  "rejected_by",
+  "rejected_on",
+  "rejection_reason",
+  "section_submission",
+  "submission_status",
+  "submission_requested_on",
+  "submission_attempts",
+  "last_submission_attempt_on",
+  "column_break_submission",
+  "submission_error",
+  "snapshot_hash",
+  "cycle_editors",
+  "section_request",
+  "last_idempotency_key",
+  "last_request_hash",
+  "last_actor"
+ ],
+ "fields": [
+  {
+   "fieldname": "section_reference",
+   "fieldtype": "Section Break",
+   "label": "Payment"
+  },
+  {
+   "fieldname": "payment_entry",
+   "fieldtype": "Link",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Payment Entry",
+   "options": "Payment Entry",
+   "read_only": 1,
+   "reqd": 1,
+   "set_only_once": 1,
+   "unique": 1
+  },
+  {
+   "description": "Always the Payment Entry's current company (refreshed on every edit/action).",
+   "fieldname": "company",
+   "fieldtype": "Link",
+   "in_standard_filter": 1,
+   "label": "Company",
+   "options": "Company",
+   "read_only": 1,
+   "reqd": 1,
+   "search_index": 1
+  },
+  {
+   "fieldname": "column_break_ref",
+   "fieldtype": "Column Break",
+   "label": ""
+  },
+  {
+   "default": "Draft",
+   "fieldname": "stage",
+   "fieldtype": "Select",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Stage",
+   "options": "Draft\nPending Verification\nVerification Completed\nReturned by Verifier\nPending Approval\nApproved\nRejected by Approver\nAccounting Submission Failed\nSubmitted\nCancelled\nClosed - Not Eligible",
+   "read_only": 1,
+   "reqd": 1,
+   "search_index": 1
+  },
+  {
+   "default": "0",
+   "description": "Optimistic concurrency version; incremented on every workflow change.",
+   "fieldname": "version",
+   "fieldtype": "Int",
+   "label": "Version",
+   "non_negative": 1,
+   "read_only": 1
+  },
+  {
+   "default": "0",
+   "fieldname": "cycle",
+   "fieldtype": "Int",
+   "label": "Review Cycle",
+   "non_negative": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "section_creator",
+   "fieldtype": "Section Break",
+   "label": "Creator"
+  },
+  {
+   "fieldname": "creator",
+   "fieldtype": "Link",
+   "in_list_view": 1,
+   "label": "Creator",
+   "options": "User",
+   "read_only": 1,
+   "reqd": 1,
+   "search_index": 1
+  },
+  {
+   "fieldname": "submitted_by",
+   "fieldtype": "Link",
+   "label": "Submitted By",
+   "options": "User",
+   "read_only": 1
+  },
+  {
+   "fieldname": "column_break_creator",
+   "fieldtype": "Column Break",
+   "label": ""
+  },
+  {
+   "fieldname": "last_submitted_on",
+   "fieldtype": "Datetime",
+   "label": "Last Submitted On",
+   "read_only": 1,
+   "search_index": 1
+  },
+  {
+   "fieldname": "stage_entered_on",
+   "fieldtype": "Datetime",
+   "label": "Stage Entered On",
+   "read_only": 1
+  },
+  {
+   "fieldname": "last_reset_on",
+   "fieldtype": "Datetime",
+   "label": "Last Reset On",
+   "read_only": 1
+  },
+  {
+   "fieldname": "section_verification",
+   "fieldtype": "Section Break",
+   "label": "Verification"
+  },
+  {
+   "default": "Not Started",
+   "fieldname": "verification_status",
+   "fieldtype": "Select",
+   "label": "Verification Status",
+   "options": "Not Started\nPending\nCompleted\nReturned\nInvalidated",
+   "read_only": 1
+  },
+  {
+   "fieldname": "verifier",
+   "fieldtype": "Link",
+   "label": "Verified By",
+   "options": "User",
+   "read_only": 1
+  },
+  {
+   "fieldname": "verified_on",
+   "fieldtype": "Datetime",
+   "label": "Verified On",
+   "read_only": 1
+  },
+  {
+   "fieldname": "verification_comment",
+   "fieldtype": "Small Text",
+   "label": "Verification Comment",
+   "read_only": 1
+  },
+  {
+   "fieldname": "column_break_verification",
+   "fieldtype": "Column Break",
+   "label": ""
+  },
+  {
+   "fieldname": "returned_by",
+   "fieldtype": "Link",
+   "label": "Returned By",
+   "options": "User",
+   "read_only": 1
+  },
+  {
+   "fieldname": "returned_on",
+   "fieldtype": "Datetime",
+   "label": "Returned On",
+   "read_only": 1
+  },
+  {
+   "fieldname": "return_reason",
+   "fieldtype": "Small Text",
+   "label": "Return Reason",
+   "read_only": 1
+  },
+  {
+   "fieldname": "section_approval",
+   "fieldtype": "Section Break",
+   "label": "Approval"
+  },
+  {
+   "default": "Not Started",
+   "fieldname": "approval_status",
+   "fieldtype": "Select",
+   "label": "Approval Status",
+   "options": "Not Started\nPending\nApproved\nRejected\nRevoked",
+   "read_only": 1
+  },
+  {
+   "fieldname": "approver",
+   "fieldtype": "Link",
+   "label": "Approved By",
+   "options": "User",
+   "read_only": 1
+  },
+  {
+   "fieldname": "approved_on",
+   "fieldtype": "Datetime",
+   "label": "Approved On",
+   "read_only": 1
+  },
+  {
+   "fieldname": "approval_comment",
+   "fieldtype": "Small Text",
+   "label": "Approval Comment",
+   "read_only": 1
+  },
+  {
+   "fieldname": "column_break_approval",
+   "fieldtype": "Column Break",
+   "label": ""
+  },
+  {
+   "fieldname": "rejected_by",
+   "fieldtype": "Link",
+   "label": "Rejected By",
+   "options": "User",
+   "read_only": 1
+  },
+  {
+   "fieldname": "rejected_on",
+   "fieldtype": "Datetime",
+   "label": "Rejected On",
+   "read_only": 1
+  },
+  {
+   "fieldname": "rejection_reason",
+   "fieldtype": "Small Text",
+   "label": "Rejection Reason",
+   "read_only": 1
+  },
+  {
+   "fieldname": "section_submission",
+   "fieldtype": "Section Break",
+   "label": "Accounting Submission"
+  },
+  {
+   "default": "Not Started",
+   "fieldname": "submission_status",
+   "fieldtype": "Select",
+   "label": "Submission Status",
+   "options": "Not Started\nBlocked - Financial Writes Disabled\nPending\nFailed\nSubmitted\nCancelled",
+   "read_only": 1
+  },
+  {
+   "description": "Set when the approval is committed with financial writes enabled; a Pending status that persists means the attempt was interrupted.",
+   "fieldname": "submission_requested_on",
+   "fieldtype": "Datetime",
+   "label": "Submission Requested On",
+   "read_only": 1
+  },
+  {
+   "default": "0",
+   "fieldname": "submission_attempts",
+   "fieldtype": "Int",
+   "label": "Submission Attempts",
+   "non_negative": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "last_submission_attempt_on",
+   "fieldtype": "Datetime",
+   "label": "Last Submission Attempt On",
+   "read_only": 1
+  },
+  {
+   "fieldname": "column_break_submission",
+   "fieldtype": "Column Break",
+   "label": ""
+  },
+  {
+   "fieldname": "submission_error",
+   "fieldtype": "Code",
+   "label": "Submission Error",
+   "options": "JSON",
+   "read_only": 1
+  },
+  {
+   "description": "SHA-256 of the Payment Entry when last submitted for verification (no values stored).",
+   "fieldname": "snapshot_hash",
+   "fieldtype": "Data",
+   "label": "Payment Snapshot Hash",
+   "read_only": 1
+  },
+  {
+   "description": "Users other than the creator who changed the payment since the last decision; they may not approve it.",
+   "fieldname": "cycle_editors",
+   "fieldtype": "Code",
+   "label": "Review Editors",
+   "options": "JSON",
+   "read_only": 1
+  },
+  {
+   "fieldname": "section_request",
+   "fieldtype": "Section Break",
+   "label": "Last Request"
+  },
+  {
+   "fieldname": "last_idempotency_key",
+   "fieldtype": "Data",
+   "label": "Last Idempotency Key",
+   "length": 64,
+   "read_only": 1
+  },
+  {
+   "fieldname": "last_request_hash",
+   "fieldtype": "Data",
+   "label": "Last Request Hash",
+   "length": 64,
+   "read_only": 1
+  },
+  {
+   "fieldname": "last_actor",
+   "fieldtype": "Link",
+   "label": "Last Actor",
+   "options": "User",
+   "read_only": 1
+  }
+ ],
+ "in_create": 1,
+ "index_web_pages_for_search": 0,
+ "links": [],
+ "modified": "2026-11-18 19:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "SaarthiERP Payment Management",
+ "name": "SaarthiERP Payment Workflow State",
+ "naming_rule": "By fieldname",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "export": 1,
+   "print": 0,
+   "read": 1,
+   "report": 1,
+   "role": "System Manager"
+  }
+ ],
+ "row_format": "Dynamic",
+ "show_title_field_in_link": 0,
+ "sort_field": "last_submitted_on",
+ "sort_order": "DESC",
+ "states": [],
+ "title_field": "payment_entry",
+ "track_changes": 0
+}

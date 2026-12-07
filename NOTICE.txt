@@ -1,0 +1,9 @@
+SaarthiERP Payment Management — release 0.2.0
+
+Publisher and designated copyright holder: SaarthiERP by Xoloteq Labs.
+
+This is proprietary software (licence category: proprietary / commercial). It is not open-source software, and no open-source licence applies to it.
+No licence to use, copy, modify or distribute it is granted by this notice.
+
+The commercial licence terms have not been written yet. They must be added before any customer or public
+distribution.

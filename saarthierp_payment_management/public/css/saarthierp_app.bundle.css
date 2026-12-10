@@ -408,12 +408,24 @@ table.sx-table { width: 100%; border-collapse: collapse; font-size: var(--sx-fs)
 .sx-menu-item:hover { background: var(--sx-surface-3); text-decoration: none; }
 .sx-menu-item svg { width: 15px; height: 15px; color: var(--sx-text-3); }
 .sx-rel { position: relative; }
-.sx-toasts { position: fixed; bottom: 20px; right: 20px; z-index: 80; display: grid; gap: 8px; width: min(380px, calc(100vw - 40px)); }
-.sx-toast { background: var(--sx-text); color: var(--sx-bg); padding: 11px 14px; border-radius: var(--sx-radius); box-shadow: var(--sx-shadow-lg);
-	display: flex; gap: 10px; align-items: flex-start; animation: sx-slide 0.18s var(--sx-ease); font-size: var(--sx-fs-sm); }
-.sx-toast.success { border-left: 3px solid var(--sx-success); }
-.sx-toast.warning { border-left: 3px solid var(--sx-warning); }
-.sx-toast.danger { border-left: 3px solid var(--sx-danger); }
+.sx-toasts { position: fixed; bottom: 20px; right: 20px; z-index: 80; display: grid; gap: 8px; width: min(380px, calc(100vw - 40px)); pointer-events: none; }
+.sx-toast { background: var(--sx-surface); color: var(--sx-text); border: 1px solid var(--sx-border); border-left: 3px solid transparent;
+	padding: 12px 14px; border-radius: var(--sx-radius-lg); box-shadow: var(--sx-shadow-lg);
+	display: flex; gap: 11px; align-items: center; animation: sx-slide 0.18s var(--sx-ease); font-size: var(--sx-fs-sm);
+	line-height: 1.45; overflow-wrap: anywhere; pointer-events: auto; }
+.sx-toast-icon { display: grid; place-items: center; width: 28px; height: 28px; flex: none; border-radius: 50%;
+	background: var(--sx-neutral-soft); color: var(--sx-text-2); }
+.sx-toast-icon svg { display: block; width: 15px; height: 15px; }
+.sx-toast-message { min-width: 0; }
+.sx-toast.success { border-left-color: var(--sx-success); }
+.sx-toast.success .sx-toast-icon { background: var(--sx-success-soft); color: var(--sx-success); }
+.sx-toast.warning { border-left-color: var(--sx-warning); }
+.sx-toast.warning .sx-toast-icon { background: var(--sx-warning-soft); color: var(--sx-warning); }
+.sx-toast.danger { border-left-color: var(--sx-danger); }
+.sx-toast.danger .sx-toast-icon { background: var(--sx-danger-soft); color: var(--sx-danger); }
+@media (max-width: 560px) {
+	.sx-toasts { right: 12px; bottom: 12px; left: 12px; width: auto; }
+}
 [data-tip] { position: relative; }
 [data-tip]:hover::after, [data-tip]:focus-visible::after { content: attr(data-tip); position: absolute; bottom: calc(100% + 6px); left: 50%;
 	transform: translateX(-50%); background: var(--sx-text); color: var(--sx-bg); font-size: var(--sx-fs-xs); padding: 5px 8px;

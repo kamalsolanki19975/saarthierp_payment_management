@@ -16,6 +16,7 @@ Security model (same as portal.py, which stays in place for the Desk page):
 """
 
 import datetime
+import hashlib
 import inspect
 import json
 from urllib.parse import quote
@@ -45,6 +46,8 @@ THEME_KEY = "saarthierp_theme"
 PRINT_FORMAT_KEY = "saarthierp_default_print_format"
 VERIFIED_PRINT_STAGES = frozenset({S.PENDING_APPROVAL, S.APPROVED, S.SUBMITTED, S.SUBMISSION_FAILED})
 NOTIFY_LINK_PREFIXES = ("/payment-management/", "/desk/payment-management")
+LEDGER_REPORT_CACHE_TTL = 120
+LEDGER_REPORT_CACHE_MAX_BYTES = 2_000_000
 
 # Navigation: id, label, section, roles that may see it. The server decides; the client only renders.
 NAV = (
@@ -193,10 +196,10 @@ def _print_format_options():
 	return out
 
 
-def _default_print_format():
+def _default_print_format(options=None):
 	getter = getattr(frappe.defaults, "get_global_default", None)
 	val = getter(PRINT_FORMAT_KEY) if callable(getter) else None
-	options = _print_format_options()
+	options = options if options is not None else _print_format_options()
 	return val if isinstance(val, str) and val in options else "Standard"
 
 
@@ -244,6 +247,89 @@ def get_overview(descriptor, roles, from_date=None, to_date=None, company=None):
 	return _clean({"ok": True, "metrics": metrics, "queues": queues, "recent": recent, "activity": activity,
 		"people": people, "companies": companies,
 		"filters": {"from_date": f["from_date"], "to_date": f["to_date"], "company": company if f["company"] else None}})
+
+
+@frappe.whitelist(methods=["GET"])
+@_api(PAYMENT_ROLES)
+def get_payment_ledger_page(descriptor, roles, payment_entry, report_type, from_date, to_date, start=0, limit=50,
+		refresh=0):
+	"""Return one permission-checked page from an ERPNext ledger report for a payment's supplier and company."""
+	name = saas_logic.clean_name(payment_entry, "payment")
+	base = portal.get_payment(name)
+	if not isinstance(base, dict) or not base.get("ok"):
+		return base
+	payment = base["payment"]
+	if payment.get("party_type") != "Supplier" or not payment.get("party") or not payment.get("company"):
+		raise errors.NotFound("Supplier payment not found.", why="It does not exist or you do not have access to it.")
+	reports = {"supplier": "Supplier Ledger Summary", "general": "General Ledger"}
+	if report_type not in reports:
+		raise errors.InvalidInput("Choose a valid ledger report.")
+	report_name = reports[report_type]
+	if not _ledger_report_access(report_name):
+		raise errors.NotPermitted(f"You do not have permission to run {report_name}.")
+	start, limit = saas_logic.paging(start, limit, default=50)
+	from_date = saas_logic.clean_date(from_date, "from date")
+	to_date = saas_logic.clean_date(to_date, "to date")
+	if not from_date or not to_date:
+		raise errors.InvalidInput("Both report dates are required.")
+	if from_date > to_date:
+		raise errors.InvalidInput("From date must be on or before to date.")
+	filters = {"company": payment["company"], "from_date": from_date, "to_date": to_date}
+	if report_type == "supplier":
+		filters["party"] = payment["party"]
+	else:
+		filters["party_type"] = "Supplier"
+		filters["party"] = [payment["party"]]
+	force_refresh = str(refresh).lower() in ("1", "true")
+	report_data = _ledger_report_data(report_type, filters, refresh=force_refresh)
+	rows = report_data["rows"]
+	items = [dict(row) for row in rows[start:start + limit]]
+	return _clean({"ok": True, "columns": report_data["columns"], "items": items, "start": start, "limit": limit,
+		"matching": len(rows), "has_more": start + len(items) < len(rows), "report_name": report_name,
+		"company": payment["company"], "supplier": payment["party"]})
+
+
+def _ledger_report_data(report_type, filters, refresh=False):
+	"""Reuse the standard report columns and rows across pages for the same user and filters."""
+	cache_key = "saarthierp_payment_ledger_report:v2:" + hashlib.sha256(
+		json.dumps([report_type, filters], sort_keys=True, default=str, separators=(",", ":")).encode()
+	).hexdigest()
+	user = frappe.session.user
+	report_data = None if refresh else frappe.cache().get_value(cache_key, user=user)
+	if report_data is None:
+		if report_type == "supplier":
+			columns, report_rows = _supplier_ledger_report_rows(filters)
+		else:
+			columns, report_rows = _general_ledger_report_rows(filters)
+		report_data = {
+			"columns": [_clean({key: column[key] for key in ("label", "fieldname", "fieldtype", "options", "width", "hidden")
+				if key in column}) for column in columns if isinstance(column, dict) and column.get("fieldname")],
+			"rows": [_clean(dict(row)) for row in report_rows],
+		}
+		if len(json.dumps(report_data, default=str, separators=(",", ":")).encode()) <= LEDGER_REPORT_CACHE_MAX_BYTES:
+			frappe.cache().set_value(cache_key, report_data, user=user, expires_in_sec=LEDGER_REPORT_CACHE_TTL)
+	return report_data
+
+
+def _ledger_report_access(report_name):
+	"""Use ERPNext's own report-role and reference-DocType permissions before reading ledger data."""
+	report = frappe.get_doc("Report", report_name)
+	return bool(not report.disabled and report.is_permitted()
+		and frappe.has_permission(report.ref_doctype, "report"))
+
+
+def _supplier_ledger_report_rows(filters):
+	"""Run ERPNext's standard Supplier Ledger Summary calculation."""
+	from erpnext.accounts.report.supplier_ledger_summary.supplier_ledger_summary import execute
+
+	return execute(frappe._dict(filters))
+
+
+def _general_ledger_report_rows(filters):
+	"""Run ERPNext's standard General Ledger calculation, including its opening, closing and running balances."""
+	from erpnext.accounts.report.general_ledger.general_ledger import execute
+
+	return execute(frappe._dict(filters))
 
 
 # ---------------------------------------------------------------- payments
@@ -303,13 +389,14 @@ def get_payment_workspace(descriptor, roles, payment_entry):
 		order_by="creation asc", limit_page_length=50)]
 	wf = base["workflow"]
 	can_print = wf.get("stage") in VERIFIED_PRINT_STAGES
+	print_formats = _print_format_options()
 	ids = [wf.get(k) for k in ("creator", "submitted_by", "verifier", "returned_by", "approver", "rejected_by")]
 	ids += [e.get("actor") for e in base.get("events") or []] + [pay.get("owner")]
 	return _clean({**base, "supplier_history": history, "open_items": open_items, "procurement": procurement,
 		"attachments": attachments, "people": _people(ids),
 		"can_print": can_print,
-		"default_print_format": _default_print_format(),
-		"print_formats": _print_format_options() if can_print else [],
+		"default_print_format": _default_print_format(print_formats),
+		"print_formats": print_formats if can_print else [],
 		"financial_writes_enabled": config.financial_writes_enabled(frappe.conf),
 		"app_url": f"{APP_ROUTE}/payments/{quote(name, safe='')}"})
 
@@ -334,22 +421,44 @@ def _paid_invoices(supplier, companies):
 	return saas_logic.format_paid_invoices([dict(r) for r in paid], [dict(r) for r in pe_refs], payments, limit=5)
 
 
-def _open_items(supplier, companies):
-	"""Outstanding purchase invoices, previous 5 paid invoices with aging, and unallocated advances of a supplier
-	in the given companies, read under the caller's permissions (frappe.get_list)."""
+def _open_items(supplier, companies, purchase_order_start=0, purchase_order_limit=50, include_purchase_orders=False):
+	"""Supplier invoices, debit notes and advances in the given companies, read under the caller's permissions."""
 	companies = [c for c in companies if c]
 	if not supplier or not companies:
-		return {"invoices": [], "advances": [], "paid_invoices": []}
+		return {"invoices": [], "debit_notes": [], "advances": [], "paid_invoices": [],
+			"purchase_orders": [], "purchase_orders_has_more": False, "purchase_orders_start": 0,
+			"purchase_orders_available": include_purchase_orders}
 	invoices = frappe.get_list("Purchase Invoice", filters=[["supplier", "=", supplier], ["company", "in", companies],
-		["docstatus", "=", 1], ["outstanding_amount", ">", 0]], fields=["name", "bill_no", "posting_date", "due_date",
+		["docstatus", "=", 1], ["is_return", "=", 0], ["outstanding_amount", ">", 0]], fields=["name", "bill_no", "posting_date", "due_date",
 		"grand_total", "outstanding_amount", "currency", "company"], order_by="posting_date asc, name asc",
+		limit_page_length=100)
+	debit_notes = frappe.get_list("Purchase Invoice", filters=[["supplier", "=", supplier], ["company", "in", companies],
+		["docstatus", "=", 1], ["is_return", "=", 1], ["outstanding_amount", "!=", 0]],
+		fields=["name", "bill_no", "posting_date", "grand_total", "outstanding_amount", "currency", "return_against"],
+		order_by="posting_date desc, name desc",
 		limit_page_length=100)
 	advances = frappe.get_list(PAYMENT_ENTRY, filters=[["party_type", "=", "Supplier"], ["party", "=", supplier],
 		["company", "in", companies], ["docstatus", "=", 1], ["payment_type", "=", "Pay"],
 		["unallocated_amount", ">", 0]], fields=["name", "posting_date", "paid_amount", "unallocated_amount",
 		"paid_from_account_currency", "company"], order_by="posting_date asc, name asc", limit_page_length=100)
-	return {"invoices": [dict(r) for r in invoices], "advances": [dict(r) for r in advances],
-		"paid_invoices": _paid_invoices(supplier, companies)}
+	purchase_orders, purchase_orders_has_more, purchase_orders_available = [], False, False
+	purchase_orders_start = 0
+	if include_purchase_orders:
+		purchase_orders_start, purchase_order_limit = saas_logic.paging(purchase_order_start, purchase_order_limit)
+		orders = frappe.get_list("Purchase Order", filters=[["supplier", "=", supplier], ["company", "in", companies],
+			["docstatus", "=", 1]], fields=["name", "transaction_date", "schedule_date", "grand_total", "currency",
+			"status"], order_by="transaction_date desc, name desc", start=purchase_orders_start,
+			limit_page_length=purchase_order_limit + 1)
+		purchase_orders_has_more = len(orders) > purchase_order_limit
+		purchase_orders = [dict(r) for r in orders[:purchase_order_limit]]
+		purchase_orders_available = True
+	else:
+		purchase_order_limit = 0
+	return {"invoices": [dict(r) for r in invoices], "debit_notes": [dict(r) for r in debit_notes],
+		"advances": [dict(r) for r in advances], "paid_invoices": _paid_invoices(supplier, companies),
+		"purchase_orders": purchase_orders, "purchase_orders_has_more": purchase_orders_has_more,
+		"purchase_orders_start": purchase_orders_start, "purchase_orders_limit": purchase_order_limit,
+		"purchase_orders_available": purchase_orders_available}
 
 
 def _procurement(references):
@@ -365,9 +474,12 @@ def _procurement(references):
 		return []
 	items = frappe.get_all("Purchase Invoice Item", filters={"parent": ["in", sorted(allowed)],
 		"parenttype": "Purchase Invoice"}, fields=["parent", "purchase_order", "purchase_receipt"])
+	items_by_invoice = {}
+	for item in items:
+		items_by_invoice.setdefault(item["parent"], []).append(item)
 	out = []
 	for name, inv in sorted(allowed.items()):
-		rows = [i for i in items if i["parent"] == name]
+		rows = items_by_invoice.get(name, [])
 		out.append({"invoice": name, "bill_no": inv.get("bill_no"), "bill_date": inv.get("bill_date"),
 			"purchase_orders": sorted({i["purchase_order"] for i in rows if i.get("purchase_order")}),
 			"purchase_receipts": sorted({i["purchase_receipt"] for i in rows if i.get("purchase_receipt")})})
@@ -545,14 +657,17 @@ def search_suppliers(descriptor, roles, query=None):
 
 @frappe.whitelist(methods=["GET"])
 @_api(frozenset({ROLE_CREATOR}))
-def get_supplier_open_items(descriptor, roles, supplier, company):
+def get_supplier_open_items(descriptor, roles, supplier, company, purchase_order_start=0, purchase_order_limit=50,
+		include_purchase_orders=0):
 	name = saas_logic.clean_name(supplier, "supplier")
 	companies = sorted(FrappeStore().user_companies(frappe.session.user))
 	if company not in companies:
 		raise errors.NotFound("Company not found.", why="It does not exist or you do not have access to it.")
 	if not frappe.get_list("Supplier", filters={"name": name}, pluck="name", limit_page_length=1):
 		raise errors.NotFound("Supplier not found.", why="It does not exist or you do not have access to it.")
-	return _clean({"ok": True, **_open_items(name, [company])})
+	include_purchase_orders = str(include_purchase_orders).lower() in ("1", "true")
+	return _clean({"ok": True, **_open_items(name, [company], purchase_order_start, purchase_order_limit,
+		include_purchase_orders=include_purchase_orders)})
 
 
 @frappe.whitelist(methods=["POST"])
@@ -585,9 +700,12 @@ def create_payment(descriptor, roles, data=None):
 	if req["allocations"]:
 		names = [a["invoice"] for a in req["allocations"]]
 		invoices = {r["name"]: dict(r) for r in frappe.get_list("Purchase Invoice", filters=[["name", "in", names]],
-			fields=["name", "supplier", "company", "docstatus", "outstanding_amount", "currency"],
+			fields=["name", "supplier", "company", "docstatus", "outstanding_amount", "currency", "credit_to"],
 			limit_page_length=len(names))}
 		saas_logic.check_allocations_against_invoices(req["allocations"], invoices, req["supplier"], req["company"])
+		invoice_party_account = saas_logic.invoice_party_account(req["allocations"], invoices)
+	else:
+		invoice_party_account = None
 	company_currency = frappe.db.get_value("Company", req["company"], "default_currency")
 	account = frappe.db.get_value("Mode of Payment Account", {"parent": req["mode_of_payment"],
 		"company": req["company"]}, "default_account")
@@ -601,7 +719,7 @@ def create_payment(descriptor, roles, data=None):
 	from erpnext.accounts.doctype.account.account import get_account_currency
 	from erpnext.accounts.party import get_party_account
 
-	party_account = get_party_account("Supplier", req["supplier"], req["company"])
+	party_account = invoice_party_account or get_party_account("Supplier", req["supplier"], req["company"])
 	if not party_account:
 		raise errors.InvalidInput("No payable account is configured for this supplier and company.",
 			action="Ask an accounts administrator to configure the default payable account.")
@@ -707,8 +825,8 @@ def get_roles_overview(descriptor, roles):
 @_api(frozenset({ROLE_PLATFORM_SUPER_ADMIN}))
 def get_settings(descriptor, roles):
 	"""Read-only system settings and Administrator print-format configuration."""
-	default_pf = _default_print_format()
 	options = _print_format_options()
+	default_pf = _default_print_format(options)
 	return {"ok": True, "settings": [
 		{"key": "version", "label": "Application version", "value": _app_version()},
 		{"key": "financial_writes", "label": "Posting to accounts after approval",

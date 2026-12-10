@@ -1,7 +1,8 @@
 """Narrow overrides of five Frappe whitelisted methods (registered via `override_whitelisted_methods` in hooks.py).
 
 Each wrapper changes behaviour ONLY for the two SaarthiERP DocTypes and otherwise delegates unchanged to Frappe's
-original function (same positional/keyword signature). They close standard read paths that bypass both permission
+original function (same endpoint arguments). RPC-only `cmd` metadata is consumed by the wrapper, not forwarded.
+They close standard read paths that bypass both permission
 hooks and the controller read guard (sources: PHASE1-3-ACCESS-CONTROL-MATRIX.md):
 
 - frappe.desk.form.linked_with.get: returns `hidden_count` per linked DocType from an unscoped frappe.get_all
@@ -81,7 +82,7 @@ def get_open_count(doctype, name, items=None):
 
 
 @frappe.whitelist()
-def dashboard_chart_get(chart_name=None, chart=None, *args, **kwargs):
+def dashboard_chart_get(chart_name=None, chart=None, *args, cmd=None, **kwargs):
 	if chart_name:
 		document_type = frappe.db.get_value("Dashboard Chart", chart_name, "document_type")
 	else:
@@ -93,7 +94,7 @@ def dashboard_chart_get(chart_name=None, chart=None, *args, **kwargs):
 
 
 @frappe.whitelist()
-def search_link(doctype, txt="", query=None, *args, **kwargs):
+def search_link(doctype, txt="", query=None, *args, cmd=None, **kwargs):
 	if _restricted_search(doctype, query):
 		return []
 	if _protected(doctype):
@@ -103,7 +104,7 @@ def search_link(doctype, txt="", query=None, *args, **kwargs):
 
 
 @frappe.whitelist()
-def search_widget(doctype, txt="", query=None, *args, **kwargs):
+def search_widget(doctype, txt="", query=None, *args, cmd=None, **kwargs):
 	if _restricted_search(doctype, query):
 		return []
 	if _protected(doctype):
@@ -113,7 +114,7 @@ def search_widget(doctype, txt="", query=None, *args, **kwargs):
 
 
 @frappe.whitelist(methods=["GET", "POST"])
-def validate_link_and_fetch(doctype, docname, fields_to_fetch=None, query=None, *args, **kwargs):
+def validate_link_and_fetch(doctype, docname, fields_to_fetch=None, query=None, *args, cmd=None, **kwargs):
 	if _restricted_search(doctype, query):
 		return {}
 	return _client.validate_link_and_fetch(doctype, docname, fields_to_fetch, query, *args, **kwargs)

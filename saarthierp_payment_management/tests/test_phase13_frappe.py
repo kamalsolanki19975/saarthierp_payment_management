@@ -258,6 +258,19 @@ class TestOverridesScopedToSaarthiERP(Base13):
 		self.assertEqual(frappe_overrides.get_open_count("Customer", "C1", ["Sales Invoice"]), {"count": "ORIGINAL"})
 		self.assertEqual(frappe._original_calls[0][1], ("Customer", "a", "q.custom"))
 
+	def test_rpc_command_is_not_forwarded_to_frappe_originals(self):
+		frappe.session.user = "Administrator"
+		frappe_overrides.search_link("DocType", "", cmd="frappe.desk.search.search_link")
+		self.assertNotIn("cmd", frappe._original_calls[-1][2])
+		frappe_overrides.search_widget("DocType", "", cmd="frappe.desk.search.search_widget")
+		self.assertNotIn("cmd", frappe._original_calls[-1][2])
+		frappe_overrides.dashboard_chart_get(chart={"document_type": "Sales Invoice"},
+			cmd="frappe.desk.doctype.dashboard_chart.dashboard_chart.get")
+		self.assertNotIn("cmd", frappe._original_calls[-1][2])
+		frappe_overrides.validate_link_and_fetch("DocType", "Payment Entry",
+			cmd="frappe.client.validate_link_and_fetch")
+		self.assertNotIn("cmd", frappe._original_calls[-1][2])
+
 
 class TestRealtimeSuppressed(Base13):
 	def test_engine_writes_do_not_broadcast(self):

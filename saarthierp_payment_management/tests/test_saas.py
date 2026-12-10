@@ -195,11 +195,29 @@ class TestDraftValidation(unittest.TestCase):
 		with self.assertRaises(errors.InvalidInput):  # missing / inaccessible
 			saas_logic.check_allocations_against_invoices(r["allocations"], {"PI-1": good["PI-1"]}, "SUP-1", "A")
 
+	def test_invoice_payments_use_the_invoice_payable_account(self):
+		r = self.req()
+		invoices = {"PI-1": {"credit_to": "Creditor for Jobwork - AGPL"},
+			"PI-2": {"credit_to": "Creditor for Jobwork - AGPL"}}
+		self.assertEqual(saas_logic.invoice_party_account(r["allocations"], invoices), "Creditor for Jobwork - AGPL")
+		self.assertIsNone(saas_logic.invoice_party_account([], invoices))
+
+	def test_invoice_allocations_require_a_single_payable_account(self):
+		r = self.req()
+		with self.assertRaises(errors.InvalidInput):
+			saas_logic.invoice_party_account(r["allocations"], {"PI-1": {"credit_to": "Creditors - AGPL"},
+				"PI-2": {"credit_to": "Creditor for Jobwork - AGPL"}})
+		with self.assertRaises(errors.InvalidInput):
+			saas_logic.invoice_party_account(r["allocations"], {"PI-1": {"credit_to": "Creditors - AGPL"},
+				"PI-2": {"credit_to": None}})
+
 
 # ---------------------------------------------------------------- API guards and visibility (fake frappe)
 
 ENDPOINTS = {  # name -> kwargs for a call
-	"get_overview": {}, "list_payments": {}, "list_drafts": {}, "get_payment_workspace": {"payment_entry": "PE-1"},
+	"get_overview": {}, "get_payment_ledger_page": {"payment_entry": "PE-1", "report_type": "general",
+		"from_date": "2026-11-01", "to_date": "2026-11-30"},
+	"list_payments": {}, "list_drafts": {}, "get_payment_workspace": {"payment_entry": "PE-1"},
 	"get_audit_feed": {}, "list_suppliers": {}, "get_supplier": {"supplier": "SUP-1"}, "get_creation_context": {},
 	"search_suppliers": {}, "search_extra_link": {"fieldname": "brand"}, "get_supplier_open_items": {"supplier": "SUP-1", "company": "A"}, "create_payment": {"data": "{}"},
 	"get_notifications": {}, "mark_notifications_read": {}, "get_roles_overview": {}, "get_settings": {},
@@ -212,6 +230,164 @@ class SaasWorld(World):
 		super().setUp()
 		self.p.set(frappe, "defaults", type("D", (), {"get_user_default": staticmethod(lambda k: None),
 			"set_user_default": staticmethod(lambda k, v: None)}))
+
+
+class TestPaymentLedgerReports(SaasWorld):
+	def setUp(self):
+		super().setUp()
+
+		class Cache:
+			def __init__(self):
+				self.values = {}
+				self.ttl = None
+
+			def get_value(self, key, user=None):
+				return self.values.get((key, user))
+
+			def set_value(self, key, value, user=None, expires_in_sec=None):
+				self.values[(key, user)] = value
+				self.ttl = expires_in_sec
+
+		self.cache = Cache()
+		self.p.set(frappe, "cache", lambda: self.cache)
+
+	def test_report_calculation_is_reused_for_pages_and_refreshed_on_request(self):
+		self.as_user("creator@example.invalid")
+		self.p.set(saas_api.portal, "get_payment", lambda name: {"ok": True, "payment": {"name": name,
+			"party_type": "Supplier", "party": "SUP-1", "company": "A"}})
+		self.p.set(saas_api, "_ledger_report_access", lambda _name: True)
+		calls = []
+		columns = [{"label": "Account", "fieldname": "account", "fieldtype": "Link", "options": "Account"}]
+		self.p.set(saas_api, "_general_ledger_report_rows", lambda filters: calls.append(filters) or
+			(columns, [{"account": f"Account {i}"} for i in range(3)]))
+		args = {"payment_entry": "PE-1", "report_type": "general",
+			"from_date": "2026-11-01", "to_date": "2026-11-30"}
+
+		first = saas_api.get_payment_ledger_page(**args, start=0, limit=1)
+		second = saas_api.get_payment_ledger_page(**args, start=1, limit=1)
+		self.assertEqual(first["items"], [{"account": "Account 0"}])
+		self.assertEqual(first["columns"], columns)
+		self.assertEqual(second["items"], [{"account": "Account 1"}])
+		self.assertEqual(len(calls), 1)
+		self.assertEqual(self.cache.ttl, saas_api.LEDGER_REPORT_CACHE_TTL)
+
+		saas_api.get_payment_ledger_page(**args, start=0, limit=1, refresh=1)
+		self.assertEqual(len(calls), 2)
+
+	def test_report_access_requires_both_report_role_and_doctype_permission(self):
+		report = frappe._dict(disabled=0, ref_doctype="GL Entry", is_permitted=lambda: True)
+		self.p.set(frappe, "get_doc", lambda *args: report)
+		self.p.set(frappe, "has_permission", lambda doctype, ptype: (doctype, ptype) == ("GL Entry", "report"))
+		self.assertTrue(saas_api._ledger_report_access("General Ledger"))
+		self.p.set(frappe, "has_permission", lambda *args: False)
+		self.assertFalse(saas_api._ledger_report_access("General Ledger"))
+
+	def test_general_ledger_endpoint_returns_a_page_scoped_to_the_open_payment(self):
+		self.as_user("creator@example.invalid")
+		self.p.set(saas_api.portal, "get_payment", lambda name: {"ok": True, "payment": {"name": name,
+			"party_type": "Supplier", "party": "SUP-1", "company": "A"}})
+		self.p.set(saas_api, "_ledger_report_access", lambda _name: True)
+		rows = [{"account": f"Account {i}"} for i in range(3)]
+		columns = [{"label": "Account", "fieldname": "account", "fieldtype": "Link"}]
+		seen = []
+		self.p.set(saas_api, "_general_ledger_report_rows", lambda filters: seen.append(filters) or (columns, rows))
+		result = saas_api.get_payment_ledger_page(payment_entry="PE-1", report_type="general",
+			from_date="2026-11-01", to_date="2026-11-30", start=1, limit=1)
+		self.assertTrue(result["ok"])
+		self.assertEqual(result["items"], [{"account": "Account 1"}])
+		self.assertEqual(result["matching"], 3)
+		self.assertTrue(result["has_more"])
+		self.assertEqual(result["start"], 1)
+		self.assertEqual(result["columns"], columns)
+		self.assertEqual(seen, [{"company": "A", "from_date": datetime.date(2026, 11, 1),
+			"to_date": datetime.date(2026, 11, 30), "party_type": "Supplier", "party": ["SUP-1"]}])
+
+	def test_supplier_ledger_uses_the_payment_supplier_filter(self):
+		self.as_user("creator@example.invalid")
+		self.p.set(saas_api.portal, "get_payment", lambda name: {"ok": True, "payment": {"name": name,
+			"party_type": "Supplier", "party": "SUP-1", "company": "A"}})
+		self.p.set(saas_api, "_ledger_report_access", lambda _name: True)
+		seen = []
+		columns = [{"label": "Supplier", "fieldname": "party", "fieldtype": "Link"},
+			{"label": "Supplier Group", "fieldname": "supplier_group", "fieldtype": "Link"}]
+		self.p.set(saas_api, "_supplier_ledger_report_rows", lambda filters: seen.append(filters)
+			or (columns, [{"party": "SUP-1", "supplier_group": "Local"}]))
+		result = saas_api.get_payment_ledger_page(payment_entry="PE-1", report_type="supplier",
+			from_date="2026-11-01", to_date="2026-11-30")
+		self.assertTrue(result["ok"])
+		self.assertEqual(result["items"], [{"party": "SUP-1", "supplier_group": "Local"}])
+		self.assertEqual(result["columns"], columns)
+		self.assertEqual(seen[0]["party"], "SUP-1")
+
+
+class TestProcurementAssembly(SaasWorld):
+	def test_purchase_order_and_receipt_references_are_grouped_by_invoice(self):
+		self.p.set(frappe, "get_list", lambda _doctype, **_kwargs: [
+			{"name": "PI-2", "bill_no": "B-2"}, {"name": "PI-1", "bill_no": "B-1"}])
+		self.p.set(frappe, "get_all", lambda _doctype, **_kwargs: [
+			{"parent": "PI-1", "purchase_order": "PO-1", "purchase_receipt": "PR-1"},
+			{"parent": "PI-1", "purchase_order": "PO-2", "purchase_receipt": None},
+			{"parent": "PI-2", "purchase_order": None, "purchase_receipt": "PR-2"},
+		])
+
+		result = saas_api._procurement([
+			{"reference_doctype": "Purchase Invoice", "reference_name": "PI-1"},
+			{"reference_doctype": "Purchase Invoice", "reference_name": "PI-2"},
+		])
+
+		self.assertEqual(result[0]["invoice"], "PI-1")
+		self.assertEqual(result[0]["purchase_orders"], ["PO-1", "PO-2"])
+		self.assertEqual(result[0]["purchase_receipts"], ["PR-1"])
+		self.assertEqual(result[1]["invoice"], "PI-2")
+		self.assertEqual(result[1]["purchase_orders"], [])
+		self.assertEqual(result[1]["purchase_receipts"], ["PR-2"])
+
+
+class TestSupplierOpenItems(SaasWorld):
+	def test_debit_notes_are_separate_and_purchase_orders_are_paged_on_request(self):
+		requests = []
+		def get_list(doctype, **kwargs):
+			requests.append((doctype, kwargs))
+			if doctype == "Purchase Invoice":
+				is_return = next((f[2] for f in kwargs["filters"] if f[0] == "is_return"), None)
+				if is_return == 0:
+					return [{"name": "PI-1"}]
+				zero_filter = next((f for f in kwargs["filters"]
+					if f[0] == "outstanding_amount" and f[1] == "!="), None)
+				debit_notes = [{"name": "DN-1", "outstanding_amount": -25},
+					{"name": "DN-ZERO", "outstanding_amount": 0}]
+				return [r for r in debit_notes if zero_filter is None or r["outstanding_amount"] != zero_filter[2]]
+			if doctype == "Purchase Order":
+				return [{"name": "PO-1"}, {"name": "PO-2"}, {"name": "PO-3"}]
+			return []
+
+		self.p.set(frappe, "get_list", get_list)
+		self.p.set(saas_api, "_paid_invoices", lambda *args: [])
+		result = saas_api._open_items("SUP-1", ["A"], purchase_order_start=0, purchase_order_limit=2,
+			include_purchase_orders=True)
+		self.assertEqual(result["invoices"], [{"name": "PI-1"}])
+		self.assertEqual(result["debit_notes"], [{"name": "DN-1", "outstanding_amount": -25}])
+		self.assertEqual([r["name"] for r in result["purchase_orders"]], ["PO-1", "PO-2"])
+		self.assertTrue(result["purchase_orders_has_more"])
+		self.assertTrue(result["purchase_orders_available"])
+		self.assertEqual(result["purchase_orders_limit"], 2)
+		po_request = next(kwargs for doctype, kwargs in requests if doctype == "Purchase Order")
+		self.assertEqual(po_request["start"], 0)
+		self.assertEqual(po_request["limit_page_length"], 3)
+		invoice_filters = [kwargs["filters"] for doctype, kwargs in requests if doctype == "Purchase Invoice"]
+		self.assertTrue(any(any(f[0] == "is_return" and f[2] == 0 for f in filters) for filters in invoice_filters))
+		self.assertTrue(any(any(f[0] == "is_return" and f[2] == 1 for f in filters) for filters in invoice_filters))
+		debit_note_filters = next(filters for filters in invoice_filters
+			if any(f[0] == "is_return" and f[2] == 1 for f in filters))
+		self.assertIn(["outstanding_amount", "!=", 0], debit_note_filters)
+
+	def test_purchase_orders_are_not_queried_when_not_requested(self):
+		requested = []
+		self.p.set(frappe, "get_list", lambda doctype, **kwargs: requested.append(doctype) or [])
+		self.p.set(saas_api, "_paid_invoices", lambda *args: [])
+		result = saas_api._open_items("SUP-1", ["A"])
+		self.assertNotIn("Purchase Order", requested)
+		self.assertFalse(result["purchase_orders_available"])
 
 
 class TestGuards(SaasWorld):
@@ -404,7 +580,9 @@ class TestStaticFrontend(unittest.TestCase):
 			if isinstance(node, ast.keyword):
 				self.assertNotEqual(node.arg, "ignore_permissions")
 			if isinstance(node, ast.Attribute):
-				self.assertNotIn(node.attr, ("submit", "sql", "set_value", "db_set", "delete_doc"), node.attr)
+				self.assertNotIn(node.attr, ("submit", "sql", "db_set", "delete_doc"), node.attr)
+				if node.attr == "set_value":
+					self.assertEqual(ast.unparse(node.value), "frappe.cache()", "only cache writes are allowed in saas_api")
 
 
 class TestSiteMandatoryFields(unittest.TestCase):
@@ -455,9 +633,13 @@ class TestRc2Fixes(SaasWorld):
 	def test_landing_only_for_admitted_users(self):
 		from saarthierp_payment_management import landing
 
+		self.assertEqual(landing.home_page_for("creator@example.invalid"), "payment-management")
+		self.assertEqual(landing.home_page_for("verifier@example.invalid"), "payment-management")
 		self.assertEqual(landing.home_page_for("approver@example.invalid"), "payment-management")
 		self.assertEqual(landing.home_page_for("super@example.invalid"), "payment-management")
-		for u in ("Administrator", "Guest", None, "sysman@example.invalid", "website@example.invalid", "disabled@example.invalid"):
+		self.assertEqual(landing.home_page_for("Administrator"), "payment-management")
+		for u in ("Guest", None, "admin.like@example.invalid", "sysman@example.invalid", "website@example.invalid",
+			"disabled@example.invalid"):
 			self.assertIsNone(landing.home_page_for(u), u)
 
 	def test_landing_never_raises(self):
@@ -478,7 +660,8 @@ class TestLoginLanding(SaasWorld):
 
 		self.p.set(frappe.local, "flags", frappe._dict())  # real Frappe: frappe.local.flags is per request
 
-		for user, expected in (("approver@example.invalid", "/payment-management"), ("Administrator", None), ("sysman@example.invalid", None)):
+		for user, expected in (("approver@example.invalid", "/payment-management"),
+			("Administrator", "/payment-management"), ("sysman@example.invalid", None)):
 			frappe.local.flags.pop("home_page", None)
 			landing.on_session_creation(type("LM", (), {"user": user})())
 			self.assertEqual(frappe.local.flags.get("home_page"), expected, user)

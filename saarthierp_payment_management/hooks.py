@@ -27,8 +27,9 @@ website_route_rules = [
 	{"from_route": "/saarthierp/<path:app_path>", "to_route": "saarthierp"},
 ]
 
-# After a normal /login, users admitted to the SaarthiERP application land on /saarthierp; everyone else (including
-# Administrator) keeps Frappe's normal landing. Consulted only when no Role.home_page / Portal Settings home applies.
+# After a normal /login, users admitted to the SaarthiERP application (including Administrator) land on
+# /payment-management; everyone else keeps Frappe's normal landing. The website hook is consulted only when no
+# Role.home_page / Portal Settings home applies; on_session_creation also sets the landing for login responses.
 get_website_user_home_page = "saarthierp_payment_management.landing.home_page_for"
 on_session_creation = ["saarthierp_payment_management.landing.on_session_creation"]
 

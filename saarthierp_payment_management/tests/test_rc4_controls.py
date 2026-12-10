@@ -12,6 +12,7 @@ from saarthierp_payment_management import tests  # noqa: F401
 import frappe  # the fake module installed by tests/__init__.py
 
 from saarthierp_payment_management import saas_logic, submission_guard
+from saarthierp_payment_management.workflow import snapshot as snap
 from saarthierp_payment_management.workflow import states as S
 
 PKG = pathlib.Path(__file__).resolve().parents[1]
@@ -137,6 +138,36 @@ class TestGuardHook(unittest.TestCase):
 		self.store_module.FrappeStore.payment_snapshot_hash = lambda s, name: "CHANGED"
 		with self.assertRaises(frappe.ValidationError) as ctx:
 			submission_guard.payment_entry_before_submit(self.doc())
+		self.assertIn("changed after it was approved", str(ctx.exception))
+
+	def test_engine_posting_uses_locked_pre_save_snapshot_before_erp_refresh(self):
+		self.engine = True
+		frappe.conf["saarthierp_payments_financial_writes"] = 1
+
+		class BeforeSave:
+			def as_dict(self):
+				return {"name": "PE-1", "payment_type": "Pay", "party_type": "Supplier", "company": "A",
+					"references": [{"reference_name": "PI-1", "allocated_amount": 100, "outstanding_amount": 100}]}
+
+		self.state["snapshot_hash"] = snap.snapshot_hash(BeforeSave().as_dict())
+		doc = self.doc()
+		doc.get_doc_before_save = lambda: BeforeSave()
+		self.store_module.FrappeStore.payment_snapshot_hash = lambda s, name: "ERPNext-refreshed-child-values"
+		self.assertIsNone(submission_guard.payment_entry_before_submit(doc))
+
+	def test_engine_posting_still_rejects_an_edit_in_the_pre_save_snapshot(self):
+		self.engine = True
+		frappe.conf["saarthierp_payments_financial_writes"] = 1
+
+		class BeforeSave:
+			def as_dict(self):
+				return {"name": "PE-1", "payment_type": "Pay", "party_type": "Supplier", "company": "A",
+					"paid_amount": 200}
+
+		doc = self.doc()
+		doc.get_doc_before_save = lambda: BeforeSave()
+		with self.assertRaises(frappe.ValidationError) as ctx:
+			submission_guard.payment_entry_before_submit(doc)
 		self.assertIn("changed after it was approved", str(ctx.exception))
 
 	def test_other_types_never_read_or_refused(self):

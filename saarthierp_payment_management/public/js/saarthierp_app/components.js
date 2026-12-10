@@ -277,11 +277,14 @@ export function dropdown(anchor, items, head) {
 
 let toastHost = null;
 export function toast(text, tone = "success", ms = 4200) {
-	if (!toastHost || !toastHost.parentNode) {
+	if (!toastHost || !toastHost.parentNode || toastHost.ownerDocument !== env.document) {
 		toastHost = h("div", { class: "sx-toasts", role: "status", "aria-live": "polite" });
 		env.document.body.appendChild(toastHost);
 	}
-	const t = h("div", { class: ["sx-toast", tone] }, icon(tone === "success" ? "check" : tone === "danger" ? "alert" : "info"), h("div", {}, text));
+	const iconName = tone === "success" ? "check" : tone === "danger" ? "alert" : "info";
+	const t = h("div", { class: ["sx-toast", tone] },
+		h("span", { class: ["sx-toast-icon", tone] }, icon(iconName)),
+		h("div", { class: "sx-toast-message" }, text));
 	toastHost.appendChild(t);
 	setTimeout(() => { if (t.parentNode) t.parentNode.removeChild(t); }, ms);
 	return t;

@@ -135,6 +135,14 @@ test("disabled buttons explain themselves and do nothing", () => {
 	assert.equal(b.getAttribute("aria-disabled"), "true");
 });
 
+test("success toast is compact and uses a tone-aware icon", () => {
+	const { document } = setup();
+	const t = comp.toast("Draft saved", "success", 1);
+	assert.equal(t.className, "sx-toast success");
+	assert.equal(t.querySelector(".sx-toast-icon.success").querySelector("svg").getAttribute("viewBox"), "0 0 24 24");
+	assert.equal(t.querySelector(".sx-toast-message").textContent, "Draft saved");
+});
+
 test("confirmation dialog requires a reason when asked", async () => {
 	const { document } = setup();
 	const p = comp.confirmDialog({ title: "Reject", confirmLabel: "Reject", reason: true });
@@ -225,6 +233,19 @@ test("overview: KPIs, queues and charts from the API; a null response renders an
 	assert.match(root.textContent, /could not be completed/);
 });
 
+test("overview keeps ledger reports out of the dashboard", async () => {
+	const metrics = { count: 0, stage_counts: {}, stage_amounts: {}, totals: [], waiting_over_threshold: 0, waiting_days: 3,
+		trend: [], primary_currency: null };
+	const { document } = setup((m) => m === API + "get_overview" ? ok({ metrics, queues: [], recent: [], activity: [],
+		people: {} }) : ok({}));
+	const { app, root } = fakeApp(document);
+	await pages.overviewPage(app, root);
+	assert.equal(root.byText("Supplier Ledger", "button"), null);
+	assert.equal(root.byText("General Ledger", "button"), null);
+	assert.doesNotMatch(root.textContent, /Supplier Ledger Summary/);
+	assert.doesNotMatch(root.textContent, /General Ledger/);
+});
+
 test("audit centre loads older pages on demand", async () => {
 	const ev = (i) => ({ event_type: "verify", actor: "v@x.com", event_time: "2026-11-18 10:00:00", payment_entry: "PE-" + i, from_state: "Pending Verification", to_state: "Pending Approval" });
 	const { document, fetch } = setup((m, o, p) => ok({ events: Number(p.start) ? [ev(3)] : [ev(1), ev(2)], has_more: !Number(p.start), people: {} }));
@@ -241,7 +262,7 @@ test("audit centre loads older pages on demand", async () => {
 });
 
 // ------------------------------------------------------------------ payment workspace and actions
-const WORKSPACE = (wf = {}) => ok({ payment: { name: "PE-1", docstatus: 0, payment_type: "Pay", company: "Acme Ltd", posting_date: "2026-11-18", party: "SUP-1", party_name: "Supplier One",
+const WORKSPACE = (wf = {}) => ok({ payment: { name: "PE-1", docstatus: 0, payment_type: "Pay", party_type: "Supplier", company: "Acme Ltd", posting_date: "2026-11-18", party: "SUP-1", party_name: "Supplier One",
 	paid_amount: 1500, paid_from_account_currency: "INR", references: [{ reference_doctype: "Purchase Invoice", reference_name: "PI-1", allocated_amount: 1500, total_amount: 2000, outstanding_amount: 2000 }],
 	deductions: [], owner: "c@x.com" }, supplier: { supplier_name: "Supplier One" }, workflow: { stage: "Pending Verification", version: 4, allowed_actions: ["verify", "return"], creator: "c@x.com", ...wf },
 	events: [{ event_type: "submit_for_verification", actor: "c@x.com", event_time: "2026-11-18 10:00:00" }], events_has_more: false, events_next_start: null, supplier_history: [],
@@ -257,6 +278,104 @@ test("payment workspace renders the server's allowed actions only", async () => 
 	assert.equal(root.byText("Approve", "button"), null);
 	root.byText("Invoices 1", "button").click();
 	assert.match(root.textContent, /PO-7/);
+});
+
+test("payment detail has ledger buttons beside Print and opens complete downloadable reports", async () => {
+	const { document, window, fetch } = setup((m, o, p) => {
+		if (m === API + "get_payment_workspace") return WORKSPACE({ stage: "Submitted", allowed_actions: [] });
+		if (m === API + "get_payment_ledger_page" && p.report_type === "supplier") return ok({
+			columns: [
+				{ label: "Supplier", fieldname: "party", fieldtype: "Link" },
+				{ label: "Supplier Group", fieldname: "supplier_group", fieldtype: "Link" },
+				{ label: "Opening Balance", fieldname: "opening_balance", fieldtype: "Currency", options: "currency" },
+				{ label: "Invoiced Amount", fieldname: "invoiced_amount", fieldtype: "Currency", options: "currency" },
+				{ label: "Paid Amount", fieldname: "paid_amount", fieldtype: "Currency", options: "currency" },
+				{ label: "Debit Note", fieldname: "return_amount", fieldtype: "Currency", options: "currency" },
+				{ label: "Closing Balance", fieldname: "closing_balance", fieldtype: "Currency", options: "currency" },
+				{ label: "Currency", fieldname: "currency", fieldtype: "Link", hidden: 1 },
+				{ label: "Dr/Cr", fieldname: "dr_or_cr", fieldtype: "Data" },
+			],
+			items: [{ party: "SUP-1", supplier_group: "Local", opening_balance: 100, invoiced_amount: 500,
+				paid_amount: 250, return_amount: -25, closing_balance: 325, currency: "INR", dr_or_cr: "Credit" }],
+			start: 0, limit: 50, matching: 1, has_more: false, report_name: "Supplier Ledger Summary",
+		});
+		if (m === API + "get_payment_ledger_page") return ok({
+			columns: [
+				{ label: "GL Entry", fieldname: "gl_entry", fieldtype: "Link", hidden: 1 },
+				{ label: "Posting Date", fieldname: "posting_date", fieldtype: "Date" },
+				{ label: "Account", fieldname: "account", fieldtype: "Link" },
+				{ label: "Debit", fieldname: "debit", fieldtype: "Currency", options: "presentation_currency" },
+				{ label: "Credit", fieldname: "credit", fieldtype: "Currency", options: "presentation_currency" },
+				{ label: "Balance", fieldname: "balance", fieldtype: "Currency", options: "presentation_currency" },
+				{ label: "Voucher Type", fieldname: "voucher_type", fieldtype: "Link" },
+				{ label: "Voucher Subtype", fieldname: "voucher_subtype", fieldtype: "Data" },
+				{ label: "Voucher No", fieldname: "voucher_no", fieldtype: "Dynamic Link" },
+				{ label: "Against Account", fieldname: "against" },
+				{ label: "Party Type", fieldname: "party_type" },
+				{ label: "Party", fieldname: "party" },
+				{ label: "Supplier Invoice No", fieldname: "bill_no" },
+			],
+			items: Number(p.start) ? [{ gl_entry: "GL-51", posting_date: "2026-11-18", account: "Bank - A",
+				presentation_currency: "INR", account_currency: "INR", voucher_type: "Payment Entry", voucher_subtype: "Pay",
+				voucher_no: "PE-51", against: "Payable - A", party_type: "Supplier", party: "SUP-1", bill_no: "B-51",
+				debit: 0, credit: 250, balance: 250 }]
+				: Array.from({ length: 50 }, (_, i) => ({ gl_entry: "GL-" + (i + 1), posting_date: "2026-11-18",
+					account: "Bank - A", presentation_currency: "INR", account_currency: "INR", voucher_type: "Payment Entry",
+					voucher_subtype: "Pay", voucher_no: "PE-" + (i + 1), against: "Payable - A", party_type: "Supplier",
+					party: "SUP-1", bill_no: "B-" + (i + 1), debit: 0, credit: 250, balance: 250 })),
+			start: Number(p.start), limit: 50, matching: 51, has_more: !Number(p.start), report_name: "General Ledger",
+		});
+		return ok({});
+	});
+	const downloads = [];
+	window.URL = { createObjectURL: (blob) => { downloads.push(blob); return "blob:test"; }, revokeObjectURL: () => {} };
+	const { app, root } = fakeApp(document);
+	await pay.paymentPage(app, root, "PE-1");
+	const actionButtons = root.querySelectorAll("button").map((b) => b.textContent);
+	assert.ok(actionButtons.indexOf("Print") >= 0);
+	assert.deepEqual(actionButtons.slice(actionButtons.indexOf("Print"), actionButtons.indexOf("Print") + 3),
+		["Print", "Supplier Ledger", "General Ledger"]);
+	assert.ok(root.byText("Supplier Ledger", "button"));
+	assert.ok(root.byText("General Ledger", "button"));
+	root.byText("Supplier Ledger", "button").click();
+	await flush();
+	assert.match(document.body.textContent, /Supplier Ledger Summary/);
+	assert.match(document.body.textContent, /Supplier Group/);
+	assert.match(document.body.textContent, /Dr\/Cr/);
+	assert.ok(!document.body.querySelectorAll("th").some((header) => header.textContent === "Currency"));
+	assert.ok(fetch.calls.some((c) => c.method === API + "get_payment_ledger_page" && c.params.report_type === "supplier"
+		&& c.params.refresh === "1"));
+	assert.ok(document.body.querySelectorAll("a").some((a) => a.getAttribute("href").includes("party=SUP-1")));
+	assert.ok(document.body.querySelectorAll("a").some((a) => a.textContent === "Open SaarthiERP report"));
+	assert.ok(document.body.querySelectorAll("button").some((b) => b.textContent === "Download CSV"));
+	document.body.querySelectorAll("button").find((b) => b.textContent === "Download CSV").click();
+	await flush();
+	assert.equal(downloads.length, 1);
+	assert.equal(downloads[0].type, "text/csv;charset=utf-8");
+	assert.match(await downloads[0].text(), /Supplier Group/);
+	document.body.querySelectorAll("button").find((b) => b.textContent === "Close").click();
+	root.byText("General Ledger", "button").click();
+	await flush();
+	assert.ok(document.body.querySelectorAll("a").some((a) => a.textContent === "Open SaarthiERP report"));
+	assert.match(document.body.textContent, /Voucher Subtype/);
+	assert.match(document.body.textContent, /Against Account/);
+	assert.match(document.body.textContent, /Supplier Invoice No/);
+	assert.match(document.body.textContent, /Payment Entry.*PE-1/);
+	assert.doesNotMatch(document.body.textContent, /Payment Entry PE-51/);
+	assert.doesNotMatch(document.body.textContent, /GL-1/);
+	assert.match(document.body.textContent, /1–50 of 51 ledger rows/);
+	document.body.querySelectorAll("button").find((b) => b.textContent === "Next").click();
+	await flush();
+	assert.ok(fetch.calls.some((c) => c.method === API + "get_payment_ledger_page"
+		&& c.params.report_type === "general" && c.params.start === "50" && c.params.refresh === "0"));
+	assert.match(document.body.textContent, /Payment Entry.*PE-51/);
+	assert.match(document.body.textContent, /51–51 of 51 ledger rows/);
+	const beforeDownload = fetch.calls.length;
+	document.body.querySelectorAll("button").find((b) => b.textContent === "Download CSV").click();
+	await flush();
+	await flush();
+	assert.deepEqual(fetch.calls.slice(beforeDownload).map((c) => c.params.start), ["0", "50"]);
+	assert.equal(downloads.length, 2);
 });
 
 test("retry posting is visibly disabled while financial writes are off", async () => {
@@ -288,6 +407,7 @@ test("actions send expected version + fresh key; a lost response shows 'Result n
 	assert.equal(call.body.reason, "Duplicate payment");
 	assert.match(call.body.idempotency_key, /^[A-Za-z0-9_-]{16,64}$/);
 	assert.match(document.body.textContent, /Result not confirmed/);
+	document.body.byText("OK", "button").click();
 	reply = ok({});
 	assert.equal(await pay.runAction(app, "reject", "PE-1", { version: 7 }, { confirm }), "done");
 	assert.notEqual(fetch.calls.at(-1).body.idempotency_key, call.body.idempotency_key);
@@ -323,7 +443,8 @@ function bootDoc(document, boot) {
 
 test("guest: branded sign-in through Frappe's login API, then into the application", async () => {
 	let reply = { status: 401, body: { message: "Invalid Login. Try again." } };
-	const { document, window, fetch } = setup((m) => (m === "login" ? reply : null), { pathname: "/payment-management/approval" });
+	const { document, window, fetch } = setup((m) => (m === "login" ? reply : m === API + "get_app_session" ? ok(SESSION) : null),
+		{ pathname: "/payment-management/approval" });
 	const root = bootDoc(document, { is_guest: true });
 	const app = new appMod.App(root, appMod.readBoot(document));
 	await app.start();
@@ -344,6 +465,38 @@ test("guest: branded sign-in through Frappe's login API, then into the applicati
 	await flush();
 	await flush();
 	assert.deepEqual(window.assigned, ["/payment-management/approval"]); // back to the requested application page, never the Desk
+	assert.ok(fetch.calls.some((call) => call.url.includes(API + "get_app_session")));
+});
+
+test("guest without a SaarthiERP role is sent to Desk after signing in from the app", async () => {
+	const { document, window } = setup((m) => m === "login"
+		? { status: 200, body: { message: "Logged In", home_page: "/desk" } }
+		: { status: 403, body: { message: { ok: false, error: { code: "ACCESS_DENIED", what: "No access." } } } },
+	{ pathname: "/payment-management/overview" });
+	const root = bootDoc(document, { is_guest: true });
+	await new appMod.App(root, appMod.readBoot(document)).start();
+	const [usr, pwd] = root.querySelectorAll("input");
+	usr.value = "staff@example.invalid";
+	pwd.value = "secret";
+	root.querySelector("form").dispatch("submit");
+	await flush();
+	await flush();
+	assert.deepEqual(window.assigned, ["/desk"]);
+});
+
+test("website users follow Frappe's normal landing page after signing in", async () => {
+	const { document, window } = setup((m) => m === "login"
+		? { status: 200, body: { message: "No App", home_page: "/my-portal" } }
+		: null, { pathname: "/payment-management/overview" });
+	const root = bootDoc(document, { is_guest: true });
+	await new appMod.App(root, appMod.readBoot(document)).start();
+	const [usr, pwd] = root.querySelectorAll("input");
+	usr.value = "portal@example.invalid";
+	pwd.value = "secret";
+	root.querySelector("form").dispatch("submit");
+	await flush();
+	await flush();
+	assert.deepEqual(window.assigned, ["/my-portal"]);
 });
 
 test("shell: server navigation only, route protection, not-found, and logout", async () => {
@@ -374,7 +527,8 @@ test("shell: server navigation only, route protection, not-found, and logout", a
 });
 
 test("dedicated login route signs in to overview for guest and offers switch account when signed in", async () => {
-	const { document, window } = setup((m) => (m === "login" ? { status: 200, body: { message: "Logged In" } } : null),
+	const { document, window } = setup((m) => m === "login" ? { status: 200, body: { message: "Logged In" } }
+		: m === API + "get_app_session" ? ok(SESSION) : null,
 		{ pathname: "/payment-management" });
 	const root = bootDoc(document, { is_guest: true });
 	const app = new appMod.App(root, appMod.readBoot(document));
@@ -589,16 +743,23 @@ test("verified payment can be printed from the panel using default print format;
 	assert.match(frame.getAttribute("src"), /SARASWAT\+CO-OPERATIVE\+BANK|SARASWAT%20CO-OPERATIVE%20BANK/);
 });
 
-test("new payment page shows previous 5 paid invoices and aging between invoice date and payment date", async () => {
+test("new payment page shows debit notes and paged purchase orders for advances", async () => {
 	const ctx = ok({ companies: [{ name: "Acme Ltd", default_currency: "INR" }], modes_of_payment: [{ name: "Cash", type: "Cash" }], today: "2026-12-07",
 		extra_fields: [], unsupported_fields: [], financial_writes_enabled: false });
 	const openItems = ok({
 		invoices: [], advances: [],
+		debit_notes: [{ name: "DN-001", posting_date: "2026-11-25", grand_total: -50, outstanding_amount: -25, currency: "INR", return_against: "PI-000" }],
 		paid_invoices: [
 			{ name: "PI-001", bill_no: "INV-99", invoice_date: "2026-11-01", paid_date: "2026-11-20", payment_entry: "PE-009", grand_total: 12000, currency: "INR", aging_days: 19 },
 		],
 	});
-	const { document } = setup((m) => (m === API + "get_creation_context" ? ctx : m === API + "search_suppliers" ? ok({ items: [{ name: "SUP-1", supplier_name: "Alpha Sup" }] }) : m === API + "get_supplier_open_items" ? openItems : ok({})));
+	const { document, fetch } = setup((m, o, p) => (m === API + "get_creation_context" ? ctx
+		: m === API + "search_suppliers" ? ok({ items: [{ name: "SUP-1", supplier_name: "Alpha Sup" }] })
+			: m === API + "get_supplier_open_items" ? ok({ ...openItems.body.message,
+				purchase_orders: p.include_purchase_orders ? (p.purchase_order_start === "0" ? [{ name: "PO-001", transaction_date: "2026-11-20", grand_total: 500, currency: "INR", status: "To Receive and Bill" }] : [{ name: "PO-002", transaction_date: "2026-11-21", grand_total: 250, currency: "INR", status: "To Receive" }]) : [],
+				purchase_orders_has_more: p.include_purchase_orders === "1" && p.purchase_order_start === "0",
+				purchase_orders_available: p.include_purchase_orders === "1" })
+				: ok({})));
 	const { app, root } = fakeApp(document);
 	await pay.newPaymentPage(app, root);
 	const supInput = root.querySelectorAll("input").find((i) => i.getAttribute("placeholder") === "Search supplier by name or ID");
@@ -609,6 +770,17 @@ test("new payment page shows previous 5 paid invoices and aging between invoice 
 	assert.match(root.textContent, /Previous 5 paid invoices & aging/);
 	assert.match(root.textContent, /PI-001/);
 	assert.match(root.textContent, /19 days/);
+	assert.match(root.textContent, /DN-001/);
+	assert.match(root.textContent, /-₹50\.00/);
+	assert.match(root.textContent, /not selectable as payment allocations/);
+	root.byText("Advance / deposit", "button").click();
+	await flush();
+	assert.match(root.textContent, /PO-001/);
+	assert.ok(fetch.calls.some((c) => c.method === API + "get_supplier_open_items" && c.params.include_purchase_orders === "1"));
+	root.byText("Load more purchase orders", "button").click();
+	await flush();
+	assert.match(root.textContent, /PO-002/);
+	assert.equal(root.byText("Load more purchase orders", "button"), null);
 });
 
 test("settings page lets Administrator set default print format", async () => {

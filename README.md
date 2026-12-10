@@ -21,6 +21,8 @@ Frappe 16.56 / ERPNext 16.54 with MariaDB (see `docs/KNOWN-LIMITATIONS.md` and `
 | Role authority: only an active Platform Super Admin grants or removes these roles; Administrator cannot | `role_guard.py`, `doc_hooks.py` |
 | Deletion protection for Payment Entries that have workflow or audit records | `deletion_guard.py`, `frappe_overrides.py` |
 | **SaarthiERP application, `/saarthierp`**: an independent SaaS-style frontend with its own sign-in, navigation, design system and light/dark themes. Pages: Overview, Payments, Payment History, Verification Centre, Approval Centre, Rejected Payments, Audit Centre, Suppliers, Notifications, New payment (draft), Users & Roles, Settings | `www/saarthierp.*`, `public/js/saarthierp_app/`, `saas_api.py` |
+| Invoice payments use the payable account configured on the selected Purchase Invoice; invoices using different payable accounts must be paid separately | `saas_api.py` |
+| Post-login landing: admitted payment-role users, Platform Super Admins, and Administrator go directly to Payment Management; other users keep the normal Desk landing | `landing.py` |
 | Legacy portal, `/desk/payment-management` (fallback): dashboard, Payment Creation, Verification, Approval, Rejected Payments, Payment History, workflow and audit history, Role Administration | Desk page `payment-management` |
 | **SaarthiERP Payments** button on the Desk home page, plus a tile on the apps screen; both open `/saarthierp` | shown only to the four SaarthiERP roles |
 | In-app notifications (no e-mail) for workflow events, to the users who must act or who need the outcome | Frappe Notification Log, type Alert; best-effort, a queue failure never affects the committed action |

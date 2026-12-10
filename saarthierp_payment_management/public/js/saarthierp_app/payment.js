@@ -1,7 +1,7 @@
 // Payment detail workspace and draft payment creation.
 import { ACTION_API, APP_API, apiGet, apiPost, debounce, env, fmtDate, fmtDateTime, h, icon, money, mount, newKey, path, relTime } from "./core.js";
 import {
-	alertBox, badge, button, confirmDialog, emptyState, errorState, field, input, modal, panel, personName, segment,
+	alertBox, badge, button, confirmDialog, emptyState, errorState, field, input, modal, pager, panel, personName, segment,
 	select, setLoading, skeletonBlock, stageBadge, table, tabs, textarea, timeline, toast,
 } from "./components.js";
 import { openItemsTables, paidInvoicesTable } from "./pages.js";
@@ -17,6 +17,14 @@ function printViewUrl(name, format, triggerPrint) {
 function downloadPdfUrl(name, format) {
 	const q = new URLSearchParams({ doctype: "Payment Entry", name, format: format || "Standard", no_letterhead: "0" });
 	return "/api/method/frappe.utils.print_format.download_pdf?" + q.toString();
+}
+
+function dateOneMonthBefore(value) {
+	const [year, month, day] = value.split("-").map(Number);
+	const priorMonth = new Date(Date.UTC(year, month - 2, 1));
+	const lastDay = new Date(Date.UTC(priorMonth.getUTCFullYear(), priorMonth.getUTCMonth() + 1, 0)).getUTCDate();
+	priorMonth.setUTCDate(Math.min(day, lastDay));
+	return priorMonth.toISOString().slice(0, 10);
 }
 
 export function openPrintPreview(p, res) {
@@ -157,6 +165,10 @@ export function renderPayment(app, root, res) {
 	if (canPrint) {
 		actionBar.appendChild(button("Print", { icon: "print", variant: "ghost", onClick: () => openPrintPreview(p, res) }));
 	}
+	if (p.party_type === "Supplier" && p.party && p.company) {
+		actionBar.appendChild(button("Supplier Ledger", { icon: "file", variant: "ghost", onClick: () => openLedgerReport("supplier") }));
+		actionBar.appendChild(button("General Ledger", { icon: "file", variant: "ghost", onClick: () => openLedgerReport("general") }));
+	}
 	const canEditInErp = p.docstatus === 0 && (wf.stage === "Draft" || wf.stage === "Returned by Verifier");
 	if (canEditInErp && (wf.creator ? wf.creator === app.session.user : p.owner === app.session.user)) {
 		actionBar.appendChild(h("a", { class: "sx-btn ghost", href: res.desk_url, target: "_blank", rel: "noopener", "data-tip": "Payment details are edited on the SaarthiERP Payment Entry. Any edit restarts the review." }, icon("external"), "Edit in SaarthiERP"));
@@ -186,8 +198,169 @@ export function renderPayment(app, root, res) {
 	const events = (res.events || []).slice();
 	let nextStart = res.events_next_start;
 	const open = openItemsTables(res.open_items || {});
+	const ledgerDates = { from: dateOneMonthBefore(p.posting_date), to: p.posting_date };
+	const ledgerPages = {
+		supplier: { columns: [], items: [], start: 0, limit: 50, matching: 0, has_more: false, loaded: false, loading: false, error: null },
+		general: { columns: [], items: [], start: 0, limit: 50, matching: 0, has_more: false, loaded: false, loading: false, error: null },
+	};
+	const ledgerRequests = { supplier: 0, general: 0 };
+	let renderLedgerModal = null;
+	let ledgerDialog = null;
+	async function loadLedger(type, start = 0) {
+		const page = ledgerPages[type];
+		const request = ++ledgerRequests[type];
+		page.start = start;
+		page.loading = true;
+		page.error = null;
+		if (renderLedgerModal) renderLedgerModal();
+		const result = await apiGet(APP_API + "get_payment_ledger_page", {
+			payment_entry: p.name, report_type: type, from_date: ledgerDates.from, to_date: ledgerDates.to, start, limit: 50,
+			refresh: start === 0 ? 1 : 0,
+		});
+		if (request !== ledgerRequests[type]) return;
+		if (app.handleAuth(result)) { page.loading = false; return; }
+		page.loading = false;
+		page.loaded = true;
+		if (!result.ok) page.error = result;
+		else Object.assign(page, result);
+		if (renderLedgerModal) renderLedgerModal();
+	}
+	function ledgerTableColumns(columns, rows) {
+		const reportColumns = (columns || []).filter((column) => column.fieldname && !column.hidden);
+		const visibleColumns = reportColumns.length ? reportColumns
+			: [...new Set(rows.flatMap((row) => Object.keys(row)))].map((fieldname) => ({ fieldname, label: fieldname }));
+		return visibleColumns.map((column) => {
+			const numeric = ["Currency", "Float", "Int", "Percent"].includes(column.fieldtype);
+			return {
+				key: column.fieldname,
+				label: column.label || column.fieldname,
+				num: numeric,
+				render: (row) => {
+					const value = row[column.fieldname];
+					if (value === null || value === undefined || value === "") return "—";
+					if (column.fieldtype === "Currency") {
+						return money(value, row[column.options] || row.currency || row.presentation_currency || row.account_currency);
+					}
+					if (column.fieldtype === "Date") return fmtDate(value) || String(value);
+					return String(value);
+				},
+			};
+		});
+	}
+	function ledgerReport(type, updateFullLink) {
+		const page = ledgerPages[type];
+		const reportName = type === "supplier" ? "Supplier Ledger Summary" : "General Ledger";
+		const from = input({ type: "date", value: ledgerDates.from });
+		from.setAttribute("aria-label", "From date");
+		from.addEventListener("change", () => { ledgerDates.from = from.value; updateFullLink(); });
+		const to = input({ type: "date", value: ledgerDates.to });
+		to.setAttribute("aria-label", "To date");
+		to.addEventListener("change", () => { ledgerDates.to = to.value; updateFullLink(); });
+		const filters = h("div", { class: "sx-toolbar" }, field("From date", from), field("To date", to),
+			button("Run report", { size: "sm", variant: "primary", onClick: () => loadLedger(type, 0) }));
+		let reportRows;
+		if (page.error) reportRows = errorState(page.error, () => loadLedger(type, page.start));
+		else if (page.loading) reportRows = skeletonBlock(8);
+		else if (!page.loaded) reportRows = emptyState("Choose a date range", "Run the report to see ledger activity for this payment's supplier and company.", null, "overview");
+		else if (!page.items.length) reportRows = emptyState("No ledger entries", `No ${reportName} rows were found for this date range.`, null, "overview");
+		else {
+			const rows = table(ledgerTableColumns(page.columns, page.items), page.items);
+			reportRows = h("div", { style: "display:grid;gap:12px" }, rows,
+				pager({ ...page, count: page.items.length }, (next) => loadLedger(type, next), "ledger rows"));
+		}
+		return h("div", { style: "display:grid;gap:12px" }, filters, reportRows);
+	}
+	function openLedgerReport(type) {
+		if (ledgerDialog) ledgerDialog.close();
+		const reportName = type === "supplier" ? "Supplier Ledger Summary" : "General Ledger";
+		const body = h("div", {});
+		const fullReportHref = () => {
+			const params = new URLSearchParams({ company: p.company, from_date: ledgerDates.from, to_date: ledgerDates.to });
+			if (type === "supplier") params.set("party", p.party);
+			else {
+				params.set("party_type", "Supplier");
+				params.set("party", JSON.stringify([p.party]));
+			}
+			return `/app/query-report/${encodeURIComponent(reportName)}?${params}`;
+		};
+		const fullReport = h("a", { class: "sx-btn ghost", href: fullReportHref(), target: "_blank", rel: "noopener" }, "Open SaarthiERP report");
+		const render = () => mount(body, ledgerReport(type, () => fullReport.setAttribute("href", fullReportHref())));
+		renderLedgerModal = render;
+		ledgerDialog = modal({
+			title: reportName,
+			body,
+			wide: true,
+			onClose: () => { renderLedgerModal = null; ledgerDialog = null; },
+			actions: (close) => [
+				fullReport,
+				button("Download CSV", { variant: "primary", onClick: (e) => downloadLedger(type, e.currentTarget) }),
+				button("Close", { onClick: close }),
+			],
+		});
+		render();
+		if (!ledgerPages[type].loaded) loadLedger(type, 0);
+	}
+	async function downloadLedger(type, downloadButton) {
+		setLoading(downloadButton, true);
+		const rows = [];
+		let columns = [];
+		let start = 0;
+		while (true) {
+			const result = await apiGet(APP_API + "get_payment_ledger_page", {
+				payment_entry: p.name, report_type: type, from_date: ledgerDates.from, to_date: ledgerDates.to, start, limit: 50,
+				refresh: start === 0 ? 1 : 0,
+			});
+			if (app.handleAuth(result)) { setLoading(downloadButton, false); return; }
+			if (!result.ok) {
+				setLoading(downloadButton, false);
+				const error = result.error || {};
+				toast([error.what, error.why, error.action].filter(Boolean).join(" ") || "Could not download the ledger report.", "danger", 9000);
+				return;
+			}
+			if (!Array.isArray(result.items)) {
+				setLoading(downloadButton, false);
+				toast("The server returned an invalid ledger report page.", "danger", 9000);
+				return;
+			}
+			if (Array.isArray(result.columns)) columns = result.columns;
+			rows.push(...result.items);
+			if (!result.has_more) break;
+			if (!result.items.length) {
+				setLoading(downloadButton, false);
+				toast("The ledger report returned an empty page before completion.", "danger", 9000);
+				return;
+			}
+			start = result.start + result.items.length;
+		}
+		setLoading(downloadButton, false);
+		if (!rows.length) { toast("There are no ledger rows to download.", "warning"); return; }
+		const visibleColumns = columns.filter((column) => column.fieldname && !column.hidden);
+		const fields = visibleColumns.length ? visibleColumns.map((column) => column.fieldname)
+			: [...new Set(rows.flatMap((row) => Object.keys(row)))];
+		const headers = visibleColumns.length ? visibleColumns.map((column) => column.label || column.fieldname) : fields;
+		const csvCell = (value) => {
+			const text = value && typeof value === "object" ? JSON.stringify(value) : String(value ?? "");
+			return `"${text.replaceAll('"', '""')}"`;
+		};
+		const csv = [headers, ...rows.map((row) => fields.map((key) => row[key]))]
+			.map((row) => row.map(csvCell).join(",")).join("\r\n");
+		const urlApi = env.window.URL;
+		if (!urlApi || !urlApi.createObjectURL) {
+			toast("This browser cannot download the CSV file.", "danger");
+			return;
+		}
+		const url = urlApi.createObjectURL(new Blob(["\ufeff", csv], { type: "text/csv;charset=utf-8" }));
+		const link = h("a", { href: url, download: `${type === "supplier" ? "supplier-ledger-summary" : "general-ledger"}-${p.name}-${ledgerDates.from}-${ledgerDates.to}.csv` });
+		env.document.body.appendChild(link);
+		link.click();
+		link.parentNode.removeChild(link);
+		urlApi.revokeObjectURL(url);
+		toast(`Downloaded ${rows.length} ledger rows.`, "success");
+	}
 	const renderTab = () => {
-		mount(tabBar, tabs([["details", "Details"], ["allocation", "Invoices", (p.references || []).length], ["supplier", "Supplier"], ["documents", "Documents", (res.attachments || []).length], ["activity", "Activity", events.length + (nextStart ? "+" : "")]], tab, (id) => { tab = id; renderTab(); }));
+		mount(tabBar, tabs([["details", "Details"], ["allocation", "Invoices", (p.references || []).length],
+			["supplier", "Supplier"], ["documents", "Documents", (res.attachments || []).length],
+			["activity", "Activity", events.length + (nextStart ? "+" : "")]], tab, (id) => { tab = id; renderTab(); }));
 		if (tab === "details") mount(tabBody, detailsTab(p, res));
 		else if (tab === "allocation") mount(tabBody, allocationTab(p, res));
 		else if (tab === "supplier") mount(tabBody, supplierTab(app, res, open));
@@ -343,7 +516,9 @@ export async function newPaymentPage(app, root) {
 	if (!ctx.ok) return mount(root, errorState(ctx, () => newPaymentPage(app, root)));
 	if (!ctx.companies.length) return mount(root, emptyState("No company assigned", "You need a Company permission to create payments. Ask your administrator.", null, "lock"));
 	const st = { company: ctx.companies.length === 1 ? ctx.companies[0].name : "", supplier: "", supplier_name: "", mode_of_payment: "", posting_date: ctx.today,
-		kind: "invoice", paid_amount: "", reference_no: "", reference_date: "", remarks: "", rows: [], advances: [], paid_invoices: [], extra: {} };
+		kind: "invoice", paid_amount: "", reference_no: "", reference_date: "", remarks: "", rows: [], advances: [], debit_notes: [],
+		paid_invoices: [], purchase_orders: [], purchase_orders_has_more: false, purchase_orders_available: false,
+		purchase_orders_loading: false, purchase_orders_error: null, purchase_order_request: 0, extra: {} };
 	const extraSpecs = ctx.extra_fields || [];
 	if ((ctx.unsupported_fields || []).length) {
 		return mount(root, emptyState("Create this payment in SaarthiERP", `Your organisation requires fields this application cannot collect yet: ${ctx.unsupported_fields.join(", ")}.`,
@@ -430,7 +605,17 @@ export async function newPaymentPage(app, root) {
 	const summary = h("div", {});
 	const allocErr = h("div", { class: "sx-error-text", role: "alert" });
 
-	const renderKind = () => mount(kindHost, segment([["invoice", "Pay invoices"], ["advance", "Advance / deposit"]], st.kind, (id) => { st.kind = id; if (id === "advance") st.rows.forEach((r) => { r.selected = false; }); renderKind(); renderInvoices(); renderSummary(); }));
+	const renderKind = () => mount(kindHost, segment([["invoice", "Pay invoices"], ["advance", "Advance / deposit"]], st.kind, (id) => {
+		st.kind = id;
+		if (id === "advance") {
+			st.rows.forEach((r) => { r.selected = false; });
+			if (st.supplier && st.company && !st.purchase_orders_available) loadPurchaseOrders();
+		} else {
+			st.purchase_order_request++;
+			st.purchase_orders_loading = false;
+		}
+		renderKind(); renderInvoices(); renderSummary();
+	}));
 
 	const searchSup = debounce(async () => {
 		const qv = supInput.value.trim();
@@ -451,7 +636,10 @@ export async function newPaymentPage(app, root) {
 	env.document.addEventListener("click", closeSup);
 
 	async function loadOpen() {
-		st.rows = []; st.advances = []; st.paid_invoices = [];
+		st.rows = []; st.advances = []; st.debit_notes = []; st.paid_invoices = [];
+		st.purchase_order_request++;
+		st.purchase_orders = []; st.purchase_orders_has_more = false; st.purchase_orders_available = false;
+		st.purchase_orders_loading = false; st.purchase_orders_error = null;
 		if (!st.supplier || !st.company) { renderInvoices(); renderSummary(); return; }
 		mount(invHost, skeletonBlock(3));
 		mount(paidHost, skeletonBlock(3));
@@ -460,28 +648,93 @@ export async function newPaymentPage(app, root) {
 		if (!r.ok) { mount(paidHost); return mount(invHost, errorState(r, loadOpen)); }
 		st.rows = r.invoices.map((i) => ({ ...i, selected: false, allocated: i.outstanding_amount }));
 		st.advances = r.advances;
+		st.debit_notes = r.debit_notes || [];
 		st.paid_invoices = r.paid_invoices || [];
 		renderInvoices(); renderSummary();
+		if (st.kind === "advance") loadPurchaseOrders();
+	}
+
+	async function loadPurchaseOrders(start = 0) {
+		if (!st.supplier || !st.company) return;
+		const request = ++st.purchase_order_request;
+		const append = start > 0;
+		st.purchase_orders_loading = true;
+		st.purchase_orders_error = null;
+		if (!append) {
+			st.purchase_orders = [];
+			st.purchase_orders_has_more = false;
+			st.purchase_orders_available = false;
+		}
+		renderInvoices();
+		const r = await apiGet(APP_API + "get_supplier_open_items", { supplier: st.supplier, company: st.company,
+			include_purchase_orders: 1, purchase_order_start: start, purchase_order_limit: 50 });
+		if (request !== st.purchase_order_request || st.kind !== "advance") return;
+		if (app.handleAuth(r)) return;
+		st.purchase_orders_loading = false;
+		if (!r.ok) {
+			st.purchase_orders_error = r;
+			renderInvoices();
+			return;
+		}
+		st.purchase_orders = append ? st.purchase_orders.concat(r.purchase_orders || []) : (r.purchase_orders || []);
+		st.purchase_orders_has_more = !!r.purchase_orders_has_more;
+		st.purchase_orders_available = !!r.purchase_orders_available;
+		renderInvoices();
 	}
 
 	function renderInvoices() {
 		if (!st.supplier || !st.company) {
 			mount(advHost);
 			mount(paidHost, h("p", { class: "sx-muted", style: "margin:0" }, "Choose a company and supplier to see the previous 5 paid invoices and aging."));
-			return mount(invHost, h("p", { class: "sx-muted", style: "margin:0" }, "Choose a company and supplier to see outstanding invoices and previous advances."));
+			return mount(invHost, h("p", { class: "sx-muted", style: "margin:0" }, "Choose a company and supplier to see outstanding invoices, debit notes and previous advances."));
 		}
-		if (st.kind === "advance") mount(invHost, alertBox("info", "Advance payment.", "The full amount is recorded as an unallocated advance to the supplier. It can be matched to invoices later in SaarthiERP."));
-		else if (!st.rows.length) mount(invHost, emptyState("No outstanding invoices", "This supplier has no submitted purchase invoices with a balance in this company. Use an advance payment instead.", null, "file"));
-		else mount(invHost, table([
+		const invoiceList = st.kind === "advance"
+			? alertBox("info", "Advance payment.", "The full amount is recorded as an unallocated advance to the supplier. It can be matched to invoices later in SaarthiERP.")
+			: !st.rows.length ? emptyState("No outstanding invoices", "This supplier has no submitted purchase invoices with a balance in this company. Use an advance payment instead.", null, "file")
+				: table([
 			{ key: "sel", label: "Pay", render: (r) => { const cb = h("input", { type: "checkbox", checked: r.selected, "aria-label": "Pay " + r.name }); cb.addEventListener("change", () => { r.selected = cb.checked; renderSummary(); }); return cb; } },
 			{ key: "n", label: "Invoice", render: (r) => h("div", {}, h("div", { class: "sx-cell-main" }, r.name), h("div", { class: "sx-cell-sub" }, (r.bill_no ? "Bill " + r.bill_no + " · " : "") + "due " + fmtDate(r.due_date))) },
 			{ key: "o", label: "Outstanding", num: true, render: (r) => h("span", { class: "sx-num" }, money(r.outstanding_amount, r.currency)) },
 			{ key: "a", label: "Allocate", num: true, render: (r) => { const i = input({ num: true, value: r.allocated }); i.setAttribute("aria-label", "Allocate to " + r.name); i.style.width = "130px"; i.addEventListener("input", () => { r.allocated = i.value; if (Number(i.value) > 0) r.selected = true; renderSummary(); }); return i; } },
-		], st.rows, { cards: false }));
+		], st.rows, { cards: false });
+		const debitNotes = st.debit_notes.length ? h("div", { style: "margin-top:16px" },
+			h("h3", { class: "sx-h3" }, "Supplier debit notes"),
+			table([
+				{ key: "name", label: "Debit note", render: (r) => h("div", {}, h("div", { class: "sx-cell-main" }, r.name), r.bill_no ? h("div", { class: "sx-cell-sub" }, "Bill " + r.bill_no) : null) },
+				{ key: "date", label: "Date", render: (r) => fmtDate(r.posting_date) },
+				{ key: "against", label: "Return against", render: (r) => r.return_against || "—" },
+				{ key: "total", label: "Amount", num: true, render: (r) => money(r.grand_total, r.currency) },
+				{ key: "outstanding", label: "Outstanding", num: true, render: (r) => money(r.outstanding_amount, r.currency) },
+			], st.debit_notes, { cards: false }),
+			h("p", { class: "sx-muted", style: "font-size:12px;margin:8px 0 0" }, "Debit notes are shown for reference and are not selectable as payment allocations.")) : null;
+		const purchaseOrders = st.kind === "advance" ? renderPurchaseOrders() : null;
+		mount(invHost, invoiceList, debitNotes, purchaseOrders);
 		mount(advHost, st.advances.length ? h("div", { style: "margin-top:16px" }, h("h3", { class: "sx-h3" }, "Previous advances with unallocated balance"),
 			h("ul", { class: "sx-list-plain" }, st.advances.map((a) => h("li", {}, h("span", {}, a.name, h("span", { class: "sx-muted" }, " · " + fmtDate(a.posting_date))), h("strong", { class: "sx-num" }, money(a.unallocated_amount, a.paid_from_account_currency))))),
 			h("p", { class: "sx-muted", style: "font-size:12px" }, "Shown for reference. Allocating existing advances to invoices is done in SaarthiERP (Payment Reconciliation).")) : null);
 		mount(paidHost, paidInvoicesTable(st.paid_invoices));
+	}
+
+	function renderPurchaseOrders() {
+		if (st.purchase_orders_error) return h("div", { style: "margin-top:16px" },
+			h("h3", { class: "sx-h3" }, "Supplier purchase orders"),
+			errorState(st.purchase_orders_error, () => loadPurchaseOrders(st.purchase_orders.length)));
+		if (st.purchase_orders_loading && !st.purchase_orders.length) return h("div", { style: "margin-top:16px" },
+			h("h3", { class: "sx-h3" }, "Supplier purchase orders"), skeletonBlock(3));
+		if (!st.purchase_orders_available && !st.purchase_orders_loading) return null;
+		const content = st.purchase_orders.length ? table([
+			{ key: "name", label: "Purchase order", render: (r) => r.name },
+			{ key: "date", label: "Date", render: (r) => fmtDate(r.transaction_date) },
+			{ key: "schedule", label: "Schedule date", render: (r) => fmtDate(r.schedule_date) },
+			{ key: "status", label: "Status", render: (r) => r.status || "—" },
+			{ key: "total", label: "Amount", num: true, render: (r) => money(r.grand_total, r.currency) },
+		], st.purchase_orders, { cards: false }) : emptyState("No submitted purchase orders", "No purchase orders for this supplier are available in the selected company.", null, "file");
+		return h("div", { style: "margin-top:16px" }, h("h3", { class: "sx-h3" }, "Supplier purchase orders"),
+			content,
+			st.purchase_orders_loading && st.purchase_orders.length ? h("p", { class: "sx-muted", style: "font-size:12px" }, "Loading more purchase orders…") : null,
+			st.purchase_orders_has_more && !st.purchase_orders_loading
+				? button("Load more purchase orders", { size: "sm", variant: "ghost", onClick: () => loadPurchaseOrders(st.purchase_orders.length) })
+				: null);
 	}
 
 	function renderSummary() {
@@ -525,7 +778,7 @@ export async function newPaymentPage(app, root) {
 					h("div", { class: "sx-field full" }, h("label", {}, "Payment type"), kindHost), fields.paid_amount,
 					fields.reference_no, fields.reference_date, field("Remarks", remarks, { full: true }))),
 				extraFields.length ? panel("Additional details required by your organisation", h("div", { class: "sx-form-grid" }, extraFields)) : null,
-				panel("Invoice allocation", h("div", {}, invHost, allocErr, advHost)),
+				panel("Invoice allocation & supplier documents", h("div", {}, invHost, allocErr, advHost)),
 				panel("Previous 5 paid invoices & aging", paidHost)),
 			h("div", { style: "display:grid;gap:16px;position:sticky;top:76px" },
 				panel("Summary", h("div", { style: "display:grid;gap:12px" }, summary, createBtn, h("p", { class: "sx-muted", style: "margin:0;font-size:12px" }, "Creates a draft Payment Entry with SaarthiERP's standard validation. Nothing is submitted or posted."))))));

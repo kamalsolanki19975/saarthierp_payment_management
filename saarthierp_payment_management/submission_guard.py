@@ -26,6 +26,7 @@ import frappe
 from saarthierp_payment_management import config
 from saarthierp_payment_management.constants import PAYMENT_ENTRY
 from saarthierp_payment_management.workflow import rules
+from saarthierp_payment_management.workflow import snapshot as snap
 from saarthierp_payment_management.workflow import states as S
 
 LOGGER = "saarthierp_payment_management"
@@ -101,7 +102,12 @@ def assess(doc, engine_context=None, writes_enabled=None):
 	events, snapshot = [], None
 	if state and engine_context and writes_enabled:
 		events = [e for e in store.list_audit(doc.name, cycle=state.get("cycle")) if e.get("event_type") == S.APPROVE]
-		snapshot = store.payment_snapshot_hash(doc.name)
+		# HRMS's EmployeePaymentEntry.validate refreshes reference child fields with db_set while submitting,
+		# before this before_submit hook runs. Validate the locked pre-save version against the approval snapshot;
+		# this still detects real edits made after approval without treating ERPNext's refresh as a user edit.
+		get_before_save = getattr(doc, "get_doc_before_save", None)
+		before_save = get_before_save() if callable(get_before_save) else None
+		snapshot = snap.snapshot_hash(before_save.as_dict()) if before_save else store.payment_snapshot_hash(doc.name)
 	ok, code = evaluate(pe, state, events, engine_context, writes_enabled, snapshot)
 	return ok, code, state
 

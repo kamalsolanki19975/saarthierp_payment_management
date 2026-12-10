@@ -112,6 +112,9 @@ export class App {
 			}
 			submit.disabled = false;
 			if (resp.ok && body && (body.message === "Logged In" || body.message === "No App" || body.home_page)) {
+				if (body.message === "No App") return env.window.location.assign(body.home_page || "/");
+				const session = await apiGet(APP_API + "get_app_session");
+				if (!session.ok) return env.window.location.assign("/desk");
 				const target = safeAppPath(env.window.location.pathname);
 				const isEntry = target === BASE || target === BASE + "/" || target === path("login");
 				return env.window.location.assign(isEntry ? path("overview") : target);

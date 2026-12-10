@@ -332,8 +332,8 @@ def validate_new_payment(raw: dict, allowed_companies) -> dict:
 
 
 def check_allocations_against_invoices(allocations, invoices: dict, supplier, company):
-	"""invoices: name -> {supplier, company, docstatus, outstanding_amount, currency} read under the caller's
-	permissions. Unknown, foreign or inaccessible invoices are reported identically."""
+	"""invoices: name -> {supplier, company, docstatus, outstanding_amount, currency, credit_to} read under the
+	caller's permissions. Unknown, foreign or inaccessible invoices are reported identically."""
 	for a in allocations:
 		inv = invoices.get(a["invoice"])
 		if not inv or inv.get("supplier") != supplier or inv.get("company") != company or inv.get("docstatus") != 1:
@@ -346,6 +346,20 @@ def check_allocations_against_invoices(allocations, invoices: dict, supplier, co
 		if a["allocated_amount"] > outstanding:
 			raise errors.InvalidInput("An allocation exceeds the invoice's outstanding amount.",
 				details={"invoice": a["invoice"], "outstanding": float(outstanding)})
+
+
+def invoice_party_account(allocations, invoices):
+	"""Return the shared payable account of allocated invoices; reject missing or mixed accounts."""
+	if not allocations:
+		return None
+	accounts = {invoices[a["invoice"]].get("credit_to") for a in allocations}
+	if None in accounts or "" in accounts:
+		raise errors.InvalidInput("A payable account could not be determined for an invoice.",
+			action="Ask an accounts administrator to check the invoice's payable account.")
+	if len(accounts) > 1:
+		raise errors.InvalidInput("The selected invoices use different payable accounts.",
+			action="Create separate payments for invoices that use the same payable account.")
+	return next(iter(accounts))
 
 
 def clean_theme(value):

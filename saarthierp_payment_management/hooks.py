@@ -36,7 +36,7 @@ on_session_creation = ["saarthierp_payment_management.landing.on_session_creatio
 add_to_apps_screen = [
 	{
 		"name": "saarthierp_payment_management",
-		"logo": "/assets/saarthierp_payment_management/images/saarthierp-favicon.png",
+		"logo": "/assets/saarthierp_payment_management/images/payment_management_64.png",
 		"title": "Payment Management",
 		"route": "/payment-management",
 		"has_permission": "saarthierp_payment_management.access.has_app_permission",

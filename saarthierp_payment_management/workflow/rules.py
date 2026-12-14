@@ -70,8 +70,11 @@ def check_expected_version(value) -> int:
 	return version
 
 
-def request_hash(action, payment_entry, expected_version, comment, reason) -> str:
-	payload = json.dumps([action, payment_entry, expected_version, comment or "", reason or ""], sort_keys=True)
+def request_hash(action, payment_entry, expected_version, comment, reason, extra=None) -> str:
+	parts = [action, payment_entry, expected_version, comment or "", reason or ""]
+	if extra is not None:
+		parts.append(extra)
+	payload = json.dumps(parts, sort_keys=True)
 	return hashlib.sha256(payload.encode()).hexdigest()
 
 

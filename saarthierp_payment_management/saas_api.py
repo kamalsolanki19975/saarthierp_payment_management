@@ -44,7 +44,7 @@ PAYMENT_ROLES = frozenset({ROLE_CREATOR, ROLE_VERIFIER, ROLE_APPROVER})
 REVIEW_ROLES = frozenset({ROLE_VERIFIER, ROLE_APPROVER})
 THEME_KEY = "saarthierp_theme"
 PRINT_FORMAT_KEY = "saarthierp_default_print_format"
-VERIFIED_PRINT_STAGES = frozenset({S.PENDING_APPROVAL, S.APPROVED, S.SUBMITTED, S.SUBMISSION_FAILED})
+POST_APPROVAL_STAGES = frozenset({S.APPROVED, S.SUBMITTED, S.SUBMISSION_FAILED})
 NOTIFY_LINK_PREFIXES = ("/payment-management/", "/desk/payment-management")
 LEDGER_REPORT_CACHE_TTL = 120
 LEDGER_REPORT_CACHE_MAX_BYTES = 2_000_000
@@ -258,6 +258,12 @@ def get_payment_ledger_page(descriptor, roles, payment_entry, report_type, from_
 	base = portal.get_payment(name)
 	if not isinstance(base, dict) or not base.get("ok"):
 		return base
+	stage = (base.get("workflow") or {}).get("stage")
+	if stage not in POST_APPROVAL_STAGES:
+		raise errors.NotPermitted(
+			"Supplier and general ledger reports are available after approval.",
+			action="Open these reports after the payment has been approved.",
+		)
 	payment = base["payment"]
 	if payment.get("party_type") != "Supplier" or not payment.get("party") or not payment.get("company"):
 		raise errors.NotFound("Supplier payment not found.", why="It does not exist or you do not have access to it.")
@@ -387,13 +393,24 @@ def get_payment_workspace(descriptor, roles, payment_entry):
 	attachments = [dict(r) for r in frappe.get_all("File", filters={"attached_to_doctype": PAYMENT_ENTRY,
 		"attached_to_name": name}, fields=["name", "file_name", "file_url", "is_private", "file_size", "creation"],
 		order_by="creation asc", limit_page_length=50)]
+	po_names = sorted({r.get("reference_name") for r in pay.get("references") or []
+		if r.get("reference_doctype") == "Purchase Order" and r.get("reference_name")})
+	po_attachments = []
+	if po_names and frappe.has_permission("Purchase Order", "read"):
+		readable_pos = {r["name"] for r in frappe.get_list("Purchase Order",
+			filters={"name": ["in", po_names]}, fields=["name"], limit_page_length=len(po_names))}
+		if readable_pos:
+			po_attachments = [dict(r, purchase_order=r.get("attached_to_name")) for r in frappe.get_all("File",
+				filters={"attached_to_doctype": "Purchase Order", "attached_to_name": ["in", sorted(readable_pos)]},
+				fields=["name", "file_name", "file_url", "is_private", "file_size", "creation", "attached_to_name"],
+				order_by="creation asc", limit_page_length=100)]
 	wf = base["workflow"]
-	can_print = wf.get("stage") in VERIFIED_PRINT_STAGES
+	can_print = wf.get("stage") in POST_APPROVAL_STAGES
 	print_formats = _print_format_options()
 	ids = [wf.get(k) for k in ("creator", "submitted_by", "verifier", "returned_by", "approver", "rejected_by")]
 	ids += [e.get("actor") for e in base.get("events") or []] + [pay.get("owner")]
 	return _clean({**base, "supplier_history": history, "open_items": open_items, "procurement": procurement,
-		"attachments": attachments, "people": _people(ids),
+		"attachments": attachments, "purchase_order_attachments": po_attachments, "people": _people(ids),
 		"can_print": can_print,
 		"default_print_format": _default_print_format(print_formats),
 		"print_formats": print_formats if can_print else [],
@@ -446,11 +463,18 @@ def _open_items(supplier, companies, purchase_order_start=0, purchase_order_limi
 	if include_purchase_orders:
 		purchase_orders_start, purchase_order_limit = saas_logic.paging(purchase_order_start, purchase_order_limit)
 		orders = frappe.get_list("Purchase Order", filters=[["supplier", "=", supplier], ["company", "in", companies],
-			["docstatus", "=", 1]], fields=["name", "transaction_date", "schedule_date", "grand_total", "currency",
-			"status"], order_by="transaction_date desc, name desc", start=purchase_orders_start,
+			["docstatus", "=", 1], ["status", "!=", "Closed"], ["per_billed", "<", 99.99]],
+			fields=["name", "transaction_date", "schedule_date", "grand_total", "rounded_total", "base_grand_total",
+				"base_rounded_total", "advance_paid", "per_billed", "currency", "status"],
+			order_by="transaction_date desc, name desc", start=purchase_orders_start,
 			limit_page_length=purchase_order_limit + 1)
 		purchase_orders_has_more = len(orders) > purchase_order_limit
-		purchase_orders = [dict(r) for r in orders[:purchase_order_limit]]
+		for row in orders[:purchase_order_limit]:
+			order = dict(row)
+			order["outstanding_amount"] = max(
+				0, float(saas_logic._money(order.get("base_rounded_total") or order.get("base_grand_total"))
+					- saas_logic._money(order.get("advance_paid"))))
+			purchase_orders.append(order)
 		purchase_orders_available = True
 	else:
 		purchase_order_limit = 0
@@ -562,7 +586,7 @@ def get_supplier(descriptor, roles, supplier, start=0, limit=50):
 # Fields the creation form sets itself (or ERPNext derives during validation).
 FORM_FIELDS = frozenset({"payment_type", "party_type", "party", "company", "posting_date", "mode_of_payment", "paid_from",
 	"paid_to", "paid_amount", "received_amount", "source_exchange_rate", "target_exchange_rate", "reference_no",
-	"reference_date", "remarks", "references"})
+	"reference_date", "remarks", "references", "favouring_name"})
 
 
 def _extra_fields():
@@ -585,6 +609,17 @@ def _extra_fields():
 			spec["link_doctype"] = df.options
 		fields.append(spec)
 	return fields, unsupported
+
+
+def _favouring_name_field():
+	"""Optional Amba custom field shown on the creation form when installed on Payment Entry."""
+	meta = frappe.get_meta(PAYMENT_ENTRY)
+	get_field = getattr(meta, "get_field", None)
+	field = get_field("favouring_name") if callable(get_field) else None
+	if not field:
+		return None
+	return {"fieldname": "favouring_name", "label": field.get("label") or "Favouring Name",
+		"required": bool(field.get("reqd"))}
 
 
 def _link_choices(spec, limit=50):
@@ -618,8 +653,9 @@ def get_creation_context(descriptor, roles):
 	for spec in extra:
 		if spec["fieldtype"] == "Link":
 			spec["choices"], spec["has_more"] = _link_choices(spec)
+	favouring_name = _favouring_name_field()
 	return _clean({"ok": True, "companies": [dict(c) for c in comp], "modes_of_payment": modes,
-		"extra_fields": extra, "unsupported_fields": unsupported,
+		"extra_fields": extra, "unsupported_fields": unsupported, "favouring_name": favouring_name,
 		"financial_writes_enabled": config.financial_writes_enabled(frappe.conf),
 		"today": frappe.utils.today()})
 
@@ -682,6 +718,15 @@ def create_payment(descriptor, roles, data=None):
 	if not isinstance(payload, dict):
 		raise errors.InvalidInput("Malformed request data.")
 	req = saas_logic.validate_new_payment(payload, companies)
+	favouring_field = _favouring_name_field()
+	favouring_name = None
+	if favouring_field:
+		favouring_name = saas_logic.clean_text(payload.get("favouring_name"), "favouring name",
+			max_len=saas_logic.NAME_MAX)
+		if favouring_field["required"] and not favouring_name:
+			raise errors.InvalidInput("Favouring Name is required.")
+	elif payload.get("favouring_name") not in (None, ""):
+		raise errors.InvalidInput("Favouring Name is not available on this site.")
 	extra_specs, unsupported = _extra_fields()
 	if unsupported:
 		raise errors.InvalidInput("This site requires payment fields that this application cannot collect: "
@@ -697,6 +742,7 @@ def create_payment(descriptor, roles, data=None):
 	if not frappe.get_list("Mode of Payment", filters={"name": req["mode_of_payment"], "enabled": 1}, pluck="name",
 			limit_page_length=1):
 		raise errors.InvalidInput("Mode of payment not found.")
+	company_currency = frappe.db.get_value("Company", req["company"], "default_currency")
 	if req["allocations"]:
 		names = [a["invoice"] for a in req["allocations"]]
 		invoices = {r["name"]: dict(r) for r in frappe.get_list("Purchase Invoice", filters=[["name", "in", names]],
@@ -706,7 +752,14 @@ def create_payment(descriptor, roles, data=None):
 		invoice_party_account = saas_logic.invoice_party_account(req["allocations"], invoices)
 	else:
 		invoice_party_account = None
-	company_currency = frappe.db.get_value("Company", req["company"], "default_currency")
+	if req["purchase_order_allocations"]:
+		names = [a["purchase_order"] for a in req["purchase_order_allocations"]]
+		orders = {r["name"]: dict(r) for r in frappe.get_list("Purchase Order",
+			filters=[["name", "in", names]], fields=["name", "supplier", "company", "docstatus", "status",
+				"grand_total", "rounded_total", "base_grand_total", "base_rounded_total", "advance_paid",
+				"per_billed", "currency"], limit_page_length=len(names))}
+		saas_logic.check_purchase_order_allocations(req["purchase_order_allocations"], orders, req["supplier"],
+			req["company"], company_currency)
 	account = frappe.db.get_value("Mode of Payment Account", {"parent": req["mode_of_payment"],
 		"company": req["company"]}, "default_account")
 	if not account:
@@ -728,13 +781,16 @@ def create_payment(descriptor, roles, data=None):
 			why="The bank or supplier account is not in the company currency.",
 			action="Create this payment in SaarthiERP.")
 	doc = frappe.new_doc(PAYMENT_ENTRY)
-	doc.update({
+	payment_fields = {
 		"payment_type": "Pay", "party_type": "Supplier", "party": req["supplier"], "company": req["company"],
 		"posting_date": req["posting_date"], "mode_of_payment": req["mode_of_payment"], "paid_from": account,
 		"paid_to": party_account, "paid_amount": float(req["paid_amount"]), "received_amount": float(req["paid_amount"]),
 		"source_exchange_rate": 1, "target_exchange_rate": 1,
 		"reference_no": req["reference_no"], "reference_date": req["reference_date"], "remarks": req["remarks"],
-	})
+	}
+	if favouring_field:
+		payment_fields["favouring_name"] = favouring_name
+	doc.update(payment_fields)
 	if req["remarks"]:
 		# ERPNext's set_remarks() replaces the remarks with a generated summary unless custom_remarks is set (found by
 		# the real-site browser run: user remarks were silently discarded).
@@ -742,6 +798,9 @@ def create_payment(descriptor, roles, data=None):
 	doc.update(extra)
 	for a in req["allocations"]:
 		doc.append("references", {"reference_doctype": "Purchase Invoice", "reference_name": a["invoice"],
+			"allocated_amount": float(a["allocated_amount"])})
+	for a in req["purchase_order_allocations"]:
+		doc.append("references", {"reference_doctype": "Purchase Order", "reference_name": a["purchase_order"],
 			"allocated_amount": float(a["allocated_amount"])})
 	savepoint = "saarthierp_create_payment"
 	frappe.db.savepoint(savepoint)

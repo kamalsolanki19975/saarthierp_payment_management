@@ -150,6 +150,13 @@ class FrappeStore:
 			return None
 		return frappe.db.get_value(PAYMENT_ENTRY, name, PE_FIELDS, as_dict=True, for_update=for_update) or None
 
+	def get_payment_reference_doctypes(self, name):
+		if not _valid_name(name):
+			return set()
+		return {r.get("reference_doctype") for r in frappe.get_all("Payment Entry Reference",
+			filters={"parent": name, "parenttype": PAYMENT_ENTRY}, fields=["reference_doctype"],
+			limit_page_length=1000) if r.get("reference_doctype")}
+
 	def has_doc_permission(self, user, name, ptype):
 		"""Authoritative per-document check (frappe.has_permission on the loaded document, so document-level
 		has_permission hooks of other apps apply). Cached per (user, name, ptype) for this request only."""

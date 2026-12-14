@@ -18,7 +18,7 @@ from saarthierp_payment_management import tests  # noqa: F401
 
 import frappe  # the fake module installed by tests/__init__.py
 
-from saarthierp_payment_management import saas_api, saas_logic
+from saarthierp_payment_management import portal, saas_api, saas_logic, saas_query
 from saarthierp_payment_management.constants import STATE_DOCTYPE
 from saarthierp_payment_management.tests.test_phase16_portal import World
 from saarthierp_payment_management.workflow import errors
@@ -181,6 +181,24 @@ class TestDraftValidation(unittest.TestCase):
 		r = self.req(kind="advance", allocations=[])
 		self.assertEqual(r["unallocated"], Decimal("1000.00"))
 
+	def test_purchase_order_advance_allocations_are_validated_and_bounded(self):
+		r = self.req(kind="advance", allocations=[], purchase_order_allocations=[
+			{"purchase_order": "PO-1", "allocated_amount": "600"}])
+		self.assertEqual(r["purchase_order_allocations"], [{"purchase_order": "PO-1", "allocated_amount": Decimal("600.00")}])
+		self.assertEqual(r["unallocated"], Decimal("400.00"))
+		orders = {"PO-1": {"supplier": "SUP-1", "company": "A", "docstatus": 1, "currency": "INR",
+			"status": "To Receive and Bill", "per_billed": 0, "base_rounded_total": 1000, "advance_paid": 200}}
+		saas_logic.check_purchase_order_allocations(r["purchase_order_allocations"], orders, "SUP-1", "A", "INR")
+		for change in ({"supplier": "OTHER"}, {"company": "B"}, {"docstatus": 0}, {"currency": "USD"},
+				{"status": "Closed"}, {"per_billed": 100}, {"advance_paid": 500}, {"advance_paid": 1000}):
+			order = dict(orders["PO-1"])
+			order.update(change)
+			with self.assertRaises(errors.InvalidInput, msg=change):
+				saas_logic.check_purchase_order_allocations(r["purchase_order_allocations"], {"PO-1": order},
+					"SUP-1", "A", "INR")
+		with self.assertRaises(errors.InvalidInput):
+			self.req(kind="invoice", purchase_order_allocations=[{"purchase_order": "PO-1", "allocated_amount": "100"}])
+
 	def test_allocations_checked_against_database_rows(self):
 		r = self.req()
 		good = {"PI-1": {"supplier": "SUP-1", "company": "A", "docstatus": 1, "outstanding_amount": 600},
@@ -254,7 +272,7 @@ class TestPaymentLedgerReports(SaasWorld):
 	def test_report_calculation_is_reused_for_pages_and_refreshed_on_request(self):
 		self.as_user("creator@example.invalid")
 		self.p.set(saas_api.portal, "get_payment", lambda name: {"ok": True, "payment": {"name": name,
-			"party_type": "Supplier", "party": "SUP-1", "company": "A"}})
+			"party_type": "Supplier", "party": "SUP-1", "company": "A"}, "workflow": {"stage": S.APPROVED}})
 		self.p.set(saas_api, "_ledger_report_access", lambda _name: True)
 		calls = []
 		columns = [{"label": "Account", "fieldname": "account", "fieldtype": "Link", "options": "Account"}]
@@ -274,6 +292,16 @@ class TestPaymentLedgerReports(SaasWorld):
 		saas_api.get_payment_ledger_page(**args, start=0, limit=1, refresh=1)
 		self.assertEqual(len(calls), 2)
 
+	def test_ledger_reports_are_unavailable_before_approval(self):
+		self.as_user("creator@example.invalid")
+		self.p.set(saas_api.portal, "get_payment", lambda name: {"ok": True, "payment": {"name": name,
+			"party_type": "Supplier", "party": "SUP-1", "company": "A"},
+			"workflow": {"stage": S.PENDING_APPROVAL}})
+		result = saas_api.get_payment_ledger_page(payment_entry="PE-1", report_type="general",
+			from_date="2026-11-01", to_date="2026-11-30")
+		self.assertFalse(result["ok"])
+		self.assertEqual(result["error"]["code"], "NOT_PERMITTED")
+
 	def test_report_access_requires_both_report_role_and_doctype_permission(self):
 		report = frappe._dict(disabled=0, ref_doctype="GL Entry", is_permitted=lambda: True)
 		self.p.set(frappe, "get_doc", lambda *args: report)
@@ -285,7 +313,7 @@ class TestPaymentLedgerReports(SaasWorld):
 	def test_general_ledger_endpoint_returns_a_page_scoped_to_the_open_payment(self):
 		self.as_user("creator@example.invalid")
 		self.p.set(saas_api.portal, "get_payment", lambda name: {"ok": True, "payment": {"name": name,
-			"party_type": "Supplier", "party": "SUP-1", "company": "A"}})
+			"party_type": "Supplier", "party": "SUP-1", "company": "A"}, "workflow": {"stage": S.APPROVED}})
 		self.p.set(saas_api, "_ledger_report_access", lambda _name: True)
 		rows = [{"account": f"Account {i}"} for i in range(3)]
 		columns = [{"label": "Account", "fieldname": "account", "fieldtype": "Link"}]
@@ -305,7 +333,7 @@ class TestPaymentLedgerReports(SaasWorld):
 	def test_supplier_ledger_uses_the_payment_supplier_filter(self):
 		self.as_user("creator@example.invalid")
 		self.p.set(saas_api.portal, "get_payment", lambda name: {"ok": True, "payment": {"name": name,
-			"party_type": "Supplier", "party": "SUP-1", "company": "A"}})
+			"party_type": "Supplier", "party": "SUP-1", "company": "A"}, "workflow": {"stage": S.APPROVED}})
 		self.p.set(saas_api, "_ledger_report_access", lambda _name: True)
 		seen = []
 		columns = [{"label": "Supplier", "fieldname": "party", "fieldtype": "Link"},
@@ -358,7 +386,8 @@ class TestSupplierOpenItems(SaasWorld):
 					{"name": "DN-ZERO", "outstanding_amount": 0}]
 				return [r for r in debit_notes if zero_filter is None or r["outstanding_amount"] != zero_filter[2]]
 			if doctype == "Purchase Order":
-				return [{"name": "PO-1"}, {"name": "PO-2"}, {"name": "PO-3"}]
+				return [{"name": "PO-1", "base_grand_total": 100, "base_rounded_total": 110, "advance_paid": 30},
+					{"name": "PO-2"}, {"name": "PO-3"}]
 			return []
 
 		self.p.set(frappe, "get_list", get_list)
@@ -368,6 +397,7 @@ class TestSupplierOpenItems(SaasWorld):
 		self.assertEqual(result["invoices"], [{"name": "PI-1"}])
 		self.assertEqual(result["debit_notes"], [{"name": "DN-1", "outstanding_amount": -25}])
 		self.assertEqual([r["name"] for r in result["purchase_orders"]], ["PO-1", "PO-2"])
+		self.assertEqual(result["purchase_orders"][0]["outstanding_amount"], 80)
 		self.assertTrue(result["purchase_orders_has_more"])
 		self.assertTrue(result["purchase_orders_available"])
 		self.assertEqual(result["purchase_orders_limit"], 2)
@@ -620,6 +650,22 @@ class TestSiteMandatoryFields(unittest.TestCase):
 		with self.assertRaises(errors.InvalidInput):
 			saas_logic.validate_extra({"anything": 1}, [])
 
+	def test_favouring_name_field_is_detected_from_payment_entry_meta(self):
+		original = frappe.get_meta
+
+		class Meta:
+			def get_field(self, fieldname):
+				return {"fieldname": fieldname, "label": "Favouring Name", "reqd": 0} if fieldname == "favouring_name" else None
+
+		frappe.get_meta = lambda _doctype: Meta()
+		try:
+			self.assertEqual(saas_api._favouring_name_field(),
+				{"fieldname": "favouring_name", "label": "Favouring Name", "required": False})
+			self.assertIn("favouring_name", portal._list_fields())
+			self.assertIn("favouring_name", saas_query._payment_fields())
+		finally:
+			frappe.get_meta = original
+
 
 class TestRc2Fixes(SaasWorld):
 	"""0.2.0-rc.2 fixes found by the real-browser run: CSRF token generation for application-only sessions, and the
@@ -851,7 +897,7 @@ class TestPrintFormatAndPaidInvoiceAging(SaasWorld):
 		self.assertFalse(bad["ok"])
 		self.assertEqual(bad["error"]["code"], "INVALID_INPUT")
 
-	def test_can_print_only_when_verified_or_beyond(self):
+	def test_can_print_only_after_approval(self):
 		from saarthierp_payment_management import portal
 
 		self.as_user("verifier@example.invalid")
@@ -861,9 +907,46 @@ class TestPrintFormatAndPaidInvoiceAging(SaasWorld):
 		self.p.set(frappe, "get_all", lambda dt, **kw: ["Payment entry"] if dt == "Print Format" else [])
 
 		for stage, expected in (("Draft", False), ("Pending Verification", False), ("Returned by Verifier", False),
-				("Pending Approval", True), ("Approved", True), ("Submitted", True), ("Rejected by Approver", False)):
+				("Pending Approval", False), ("Approved", True), ("Submitted", True),
+				("Accounting Submission Failed", True), ("Rejected by Approver", False)):
 			self.p.set(portal, "get_payment", lambda n, st=stage: {"ok": True, "payment": {"name": n, "party": "S",
 				"company": "A", "owner": "c@x", "references": []}, "workflow": {"stage": st}, "events": []})
 			res = saas_api.get_payment_workspace("PE-1")
 			self.assertEqual(res["can_print"], expected, stage)
 			self.assertEqual(res["default_print_format"], "Standard")
+
+	def test_purchase_order_files_are_limited_to_readable_references(self):
+		from saarthierp_payment_management import portal
+
+		self.as_user("verifier@example.invalid")
+		self.p.set(saas_api.saas_query, "page", lambda *a, **k: ([], 0))
+		self.p.set(saas_api, "_open_items", lambda *a: {"invoices": [], "advances": []})
+		self.p.set(saas_api, "_procurement", lambda *a: [])
+		self.p.set(frappe, "has_permission", lambda doctype, ptype: doctype == "Purchase Order" and ptype == "read")
+		self.p.set(portal, "get_payment", lambda _name: {"ok": True,
+			"payment": {"name": "PE-1", "party": "SUP-1", "company": "A", "owner": "c@x",
+				"references": [{"reference_doctype": "Purchase Order", "reference_name": "PO-1"},
+					{"reference_doctype": "Purchase Order", "reference_name": "PO-2"}]},
+			"workflow": {"stage": "Pending Verification"}, "events": []})
+		po_queries = []
+		self.p.set(frappe, "get_list", lambda doctype, **kw: po_queries.append((doctype, kw)) or
+			([{"name": "PO-1"}] if doctype == "Purchase Order" else []))
+
+		def get_all(doctype, **kw):
+			if doctype == "Print Format":
+				return []
+			if doctype == "File" and kw["filters"]["attached_to_doctype"] == "Purchase Order":
+				self.assertEqual(kw["filters"]["attached_to_name"], ["in", ["PO-1"]])
+				return [{"name": "FILE-1", "file_name": "po.pdf", "file_url": "/private/files/po.pdf",
+					"attached_to_name": "PO-1"}]
+			return []
+		self.p.set(frappe, "get_all", get_all)
+
+		result = saas_api.get_payment_workspace("PE-1")
+		self.assertEqual(po_queries[0][1]["filters"]["name"], ["in", ["PO-1", "PO-2"]])
+		self.assertEqual(result["purchase_order_attachments"][0]["purchase_order"], "PO-1")
+		self.assertEqual([f["name"] for f in result["purchase_order_attachments"]], ["FILE-1"])
+		self.p.set(frappe, "has_permission", lambda *_a, **_kw: False)
+		without_po_read = saas_api.get_payment_workspace("PE-1")
+		self.assertEqual(without_po_read["purchase_order_attachments"], [])
+		self.assertEqual(len(po_queries), 1)

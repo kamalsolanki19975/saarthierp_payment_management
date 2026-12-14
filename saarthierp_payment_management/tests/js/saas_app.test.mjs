@@ -178,7 +178,12 @@ function fakeApp(document, extra = {}) {
 
 test("payment list: rows, filters from the URL, sorting, pagination and row navigation", async () => {
 	const { document, fetch, window } = setup((m, o, params) => {
-		if (m === API + "list_payments") return ok({ items: [ROW("PE-1"), ROW("PE-2")], people: { "c@x.com": { full_name: "Cara Creator" } }, start: Number(params.start || 0), limit: 20, has_more: true, matching: 41 });
+		if (m === API + "list_payments") {
+			const first = ROW("PE-1");
+			first.payment.favouring_name = "Alpha Payee";
+			return ok({ items: [first, ROW("PE-2")], people: { "c@x.com": { full_name: "Cara Creator" } },
+				start: Number(params.start || 0), limit: 20, has_more: true, matching: 41 });
+		}
 	}, { pathname: "/payment-management/payments", search: "?company=Acme%20Ltd&search=steel" });
 	const { app, root } = fakeApp(document);
 	await pages.listPage(app, root, "payments");
@@ -187,6 +192,7 @@ test("payment list: rows, filters from the URL, sorting, pagination and row navi
 	assert.equal(first.params.sort_by, "submitted");
 	assert.match(root.textContent, /PE-1/);
 	assert.match(root.textContent, /Supplier <b>One<\/b>/); // text, not markup
+	assert.match(root.textContent, /Favouring Name: Alpha Payee/);
 	assert.match(root.textContent, /Cara Creator/);
 	assert.match(root.textContent, /1–2 of 41/);
 	root.querySelectorAll("button").find((b) => b.getAttribute("aria-label") === "Sort by Supplier").click();
@@ -280,9 +286,24 @@ test("payment workspace renders the server's allowed actions only", async () => 
 	assert.match(root.textContent, /PO-7/);
 });
 
+test("payment detail displays the saved favouring name beside the supplier", async () => {
+	const workspace = WORKSPACE();
+	workspace.body.message.payment.favouring_name = "IIGM PAYMENTS";
+	const { document } = setup((m) => m === API + "get_payment_workspace" ? workspace : ok({}));
+	const { app, root } = fakeApp(document);
+	await pay.paymentPage(app, root, "PE-1");
+	assert.match(root.textContent, /Favouring Name: IIGM PAYMENTS/);
+	root.byText("Supplier", "button").click();
+	assert.match(root.textContent, /IIGM PAYMENTS/);
+});
+
 test("payment detail has ledger buttons beside Print and opens complete downloadable reports", async () => {
 	const { document, window, fetch } = setup((m, o, p) => {
-		if (m === API + "get_payment_workspace") return WORKSPACE({ stage: "Submitted", allowed_actions: [] });
+		if (m === API + "get_payment_workspace") {
+			const workspace = WORKSPACE({ stage: "Submitted", allowed_actions: [] });
+			workspace.body.message.can_print = true;
+			return workspace;
+		}
 		if (m === API + "get_payment_ledger_page" && p.report_type === "supplier") return ok({
 			columns: [
 				{ label: "Supplier", fieldname: "party", fieldtype: "Link" },
@@ -415,6 +436,70 @@ test("actions send expected version + fresh key; a lost response shows 'Result n
 	assert.equal(await pay.runAction(app, "reject", "PE-1", { version: 7 }, { confirm }), "failed");
 	assert.match(document.body.textContent, /Someone else acted first/);
 	assert.equal(await pay.runAction(app, "reject", "PE-1", { version: 7 }, { confirm: async () => null }), null); // cancelled: nothing sent
+});
+
+test("verification sends the editable checkpoint values with its action", async () => {
+	const { document, fetch } = setup((m) => (m === ACT + "verify" ? ok({}) : null));
+	const { app } = fakeApp(document);
+	const checkpoints = { quality_check: true, quantity_check: false, price_check: true };
+	const outcome = await pay.runAction(app, "verify", "PE-1", { version: 3 }, {
+		confirm: async () => ({}), checkpoints,
+	});
+	assert.equal(outcome, "done");
+	assert.deepEqual(fetch.calls.at(-1).body.checkpoints, checkpoints);
+});
+
+test("payment invoice cannot be verified until every applicable checkpoint is checked", async () => {
+	const workflow = { stage: "Pending Verification", version: 4, allowed_actions: ["verify"],
+		quality_check: false, quantity_check: false, price_check: false, ledger_check: false, no_debit_note_applied: false };
+	const { document, fetch } = setup((m) => m === API + "get_payment_workspace" ? WORKSPACE(workflow)
+		: m === ACT + "verify" ? ok({}) : ok({}));
+	const { app, root } = fakeApp(document);
+	await pay.paymentPage(app, root, "PE-1");
+
+	const verify = root.byText("Verify and forward", "button");
+	assert.equal(verify.disabled, true);
+	root.byText("Review checklist", "button").click();
+	for (const label of ["Quality Check", "Quantity Check", "Price Check", "Ledger Check", "No Debit Note Applied"]) {
+		const checkbox = root.querySelectorAll("input").find((input) => input.getAttribute("aria-label") === label);
+		assert.ok(checkbox, `${label} is shown`);
+		checkbox.checked = true;
+		checkbox.dispatch("change");
+	}
+	assert.equal(verify.disabled, false);
+	verify.click();
+	document.body.querySelectorAll("button").filter((button) => button.textContent === "Verify and forward").at(-1).click();
+	await flush();
+	const request = fetch.calls.find((call) => call.method === ACT + "verify");
+	assert.deepEqual(request.body.checkpoints, {
+		quality_check: true, quantity_check: true, price_check: true, ledger_check: true, no_debit_note_applied: true,
+	});
+});
+
+test("approver sees verified checkpoints read-only and approves without changing them", async () => {
+	const workflow = { stage: "Pending Approval", version: 5, allowed_actions: ["approve"],
+		price_check: true, costing_check: true, attachment_check: true };
+	const workspace = WORKSPACE(workflow);
+	workspace.body.message.payment.references = [{ reference_doctype: "Purchase Order", reference_name: "PO-1" }];
+	const { document, fetch } = setup((m) => m === API + "get_payment_workspace" ? workspace
+		: m === ACT + "approve" ? ok({}) : ok({}));
+	const { app, root } = fakeApp(document);
+	await pay.paymentPage(app, root, "PE-1");
+	const approve = root.byText("Approve", "button");
+	assert.equal(approve.disabled, false);
+	root.byText("Review checklist", "button").click();
+	assert.match(root.textContent, /read-only after verification/);
+	for (const label of ["Price Check", "Costing Check", "Attachment Check"]) {
+		const checkbox = root.querySelectorAll("input").find((input) => input.getAttribute("aria-label") === label);
+		assert.ok(checkbox, `${label} is shown`);
+		assert.equal(checkbox.checked, true);
+		assert.equal(checkbox.disabled, true);
+	}
+	approve.click();
+	document.body.querySelectorAll("button").filter((button) => button.textContent === "Approve").at(-1).click();
+	await flush();
+	const request = fetch.calls.find((call) => call.method === ACT + "approve");
+	assert.equal(Object.hasOwn(request.body, "checkpoints"), false);
 });
 
 test("draft validation and allocation totals", () => {
@@ -718,7 +803,7 @@ test("extra Link field with has_more uses searchable combobox via search_extra_l
 	assert.equal(brandIn.value, "Zebra Brand");
 });
 
-test("verified payment can be printed from the panel using default print format; unverified cannot", async () => {
+test("payment print and ledger actions are available only after approval", async () => {
 	const base1 = WORKSPACE({ stage: "Pending Verification", allowed_actions: ["verify"] });
 	base1.body.message.can_print = false;
 	base1.body.message.default_print_format = "SARASWAT";
@@ -734,10 +819,21 @@ test("verified payment can be printed from the panel using default print format;
 	const { document: d2 } = setup(() => base2);
 	const { app: a2, root: r2 } = fakeApp(d2);
 	await pay.paymentPage(a2, r2, "PE-1");
-	const printBtn = r2.byText("Print", "button");
-	assert.ok(printBtn, "Print button shown once payment is verified");
+	assert.equal(r2.byText("Print", "button"), null, "approval-pending payments cannot be printed");
+	assert.equal(r2.byText("Supplier Ledger", "button"), null);
+	assert.equal(r2.byText("General Ledger", "button"), null);
+
+	const base3 = WORKSPACE({ stage: "Approved", allowed_actions: [] });
+	base3.body.message.can_print = true;
+	base3.body.message.default_print_format = "SARASWAT CO-OPERATIVE BANK";
+	base3.body.message.print_formats = ["Standard", "SARASWAT CO-OPERATIVE BANK"];
+	const { document: d3 } = setup(() => base3);
+	const { app: a3, root: r3 } = fakeApp(d3);
+	await pay.paymentPage(a3, r3, "PE-1");
+	const printBtn = r3.byText("Print", "button");
+	assert.ok(printBtn, "Print button shown after payment approval");
 	printBtn.click();
-	const frame = d2.body.querySelector("iframe");
+	const frame = d3.body.querySelector("iframe");
 	assert.ok(frame, "print preview iframe opened inside panel modal");
 	assert.match(frame.getAttribute("src"), /\/printview\?/);
 	assert.match(frame.getAttribute("src"), /SARASWAT\+CO-OPERATIVE\+BANK|SARASWAT%20CO-OPERATIVE%20BANK/);
@@ -745,7 +841,8 @@ test("verified payment can be printed from the panel using default print format;
 
 test("new payment page shows debit notes and paged purchase orders for advances", async () => {
 	const ctx = ok({ companies: [{ name: "Acme Ltd", default_currency: "INR" }], modes_of_payment: [{ name: "Cash", type: "Cash" }], today: "2026-12-07",
-		extra_fields: [], unsupported_fields: [], financial_writes_enabled: false });
+		extra_fields: [], unsupported_fields: [], favouring_name: { fieldname: "favouring_name", label: "Favouring Name", required: false },
+		financial_writes_enabled: false });
 	const openItems = ok({
 		invoices: [], advances: [],
 		debit_notes: [{ name: "DN-001", posting_date: "2026-11-25", grand_total: -50, outstanding_amount: -25, currency: "INR", return_against: "PI-000" }],
@@ -754,9 +851,10 @@ test("new payment page shows debit notes and paged purchase orders for advances"
 		],
 	});
 	const { document, fetch } = setup((m, o, p) => (m === API + "get_creation_context" ? ctx
+		: m === API + "create_payment" ? ok({ payment_entry: "PE-PO-001" })
 		: m === API + "search_suppliers" ? ok({ items: [{ name: "SUP-1", supplier_name: "Alpha Sup" }] })
 			: m === API + "get_supplier_open_items" ? ok({ ...openItems.body.message,
-				purchase_orders: p.include_purchase_orders ? (p.purchase_order_start === "0" ? [{ name: "PO-001", transaction_date: "2026-11-20", grand_total: 500, currency: "INR", status: "To Receive and Bill" }] : [{ name: "PO-002", transaction_date: "2026-11-21", grand_total: 250, currency: "INR", status: "To Receive" }]) : [],
+				purchase_orders: p.include_purchase_orders ? (p.purchase_order_start === "0" ? [{ name: "PO-001", transaction_date: "2026-11-20", grand_total: 500, outstanding_amount: 500, currency: "INR", status: "To Receive and Bill" }] : [{ name: "PO-002", transaction_date: "2026-11-21", grand_total: 250, outstanding_amount: 250, currency: "INR", status: "To Receive" }]) : [],
 				purchase_orders_has_more: p.include_purchase_orders === "1" && p.purchase_order_start === "0",
 				purchase_orders_available: p.include_purchase_orders === "1" })
 				: ok({})));
@@ -767,6 +865,11 @@ test("new payment page shows debit notes and paged purchase orders for advances"
 	await new Promise((r) => setTimeout(r, 350));
 	root.querySelectorAll("button").find((b) => b.textContent.includes("Alpha Sup")).click();
 	await flush();
+	const favouringName = root.querySelectorAll("input").find((i) => i.getAttribute("placeholder") === "Favouring Name");
+	assert.ok(favouringName);
+	assert.equal(favouringName.value, "Alpha Sup");
+	favouringName.value = "Alpha Payee";
+	favouringName.dispatch("input");
 	assert.match(root.textContent, /Previous 5 paid invoices & aging/);
 	assert.match(root.textContent, /PI-001/);
 	assert.match(root.textContent, /19 days/);
@@ -781,6 +884,26 @@ test("new payment page shows debit notes and paged purchase orders for advances"
 	await flush();
 	assert.match(root.textContent, /PO-002/);
 	assert.equal(root.byText("Load more purchase orders", "button"), null);
+	for (const name of ["PO-001", "PO-002"]) {
+		const checkbox = root.querySelectorAll("input").find((i) => i.getAttribute("aria-label") === "Advance against " + name);
+		assert.ok(checkbox, `${name} can be selected`);
+		checkbox.checked = true;
+		checkbox.dispatch("change");
+	}
+	const mode = root.querySelectorAll("select")[1];
+	mode.value = "Cash";
+	mode.dispatch("change");
+	const amount = root.querySelectorAll("input").find((i) => i.getAttribute("placeholder") === "0.00");
+	amount.value = "750";
+	amount.dispatch("input");
+	root.byText("Create draft payment", "button").click();
+	await flush();
+	const createCall = fetch.calls.find((c) => c.method === API + "create_payment");
+	assert.equal(createCall.body.data.favouring_name, "Alpha Payee");
+	assert.deepEqual(createCall.body.data.purchase_order_allocations, [
+		{ purchase_order: "PO-001", allocated_amount: 500 },
+		{ purchase_order: "PO-002", allocated_amount: 250 },
+	]);
 });
 
 test("settings page lets Administrator set default print format", async () => {

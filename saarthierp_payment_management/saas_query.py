@@ -38,6 +38,15 @@ def _tables():
 	return frappe.qb.DocType(STATE_DOCTYPE), frappe.qb.DocType(PAYMENT_ENTRY)
 
 
+def _payment_fields():
+	fields = list(PE_FIELDS)
+	meta = frappe.get_meta(PAYMENT_ENTRY)
+	get_field = getattr(meta, "get_field", None)
+	if callable(get_field) and get_field("favouring_name"):
+		fields.append("favouring_name")
+	return fields
+
+
 def _qb():
 	"""Query-builder helpers, imported at call time (the module stays importable without a Frappe site)."""
 	from frappe.database.query import RawCriterion
@@ -109,10 +118,11 @@ def page(user, f=None, stage=None, sort_key="submitted", order="desc", start=0, 
 	if base is None:
 		return [], 0
 	q, ST, PE = base
+	pe_fields = _payment_fields()
 	direction = F.Order.asc if order == "asc" else F.Order.desc
 	col = SORTS.get(sort_key, SORTS["submitted"])(ST, PE)
 	fields = [getattr(ST, c).as_(c) for c in engine.STATE_FIELDS]
-	fields += [getattr(PE, c).as_(f"pe__{c}") for c in PE_FIELDS]
+	fields += [getattr(PE, c).as_(f"pe__{c}") for c in pe_fields]
 	rows = (q.select(*fields).orderby(col, order=direction).orderby(ST.name, order=direction)
 		.limit(limit).offset(start).run(as_dict=True))
 	total = None
@@ -124,6 +134,7 @@ def page(user, f=None, stage=None, sort_key="submitted", order="desc", start=0, 
 def _row(r):
 	state = {c: r.get(c) for c in engine.STATE_FIELDS}
 	pay = {c: r.get(f"pe__{c}") for c in PE_FIELDS}
+	pay["favouring_name"] = r.get("pe__favouring_name")
 	pay["currency"] = pay.get("paid_from_account_currency")
 	return {**engine.summary(state), "payment": pay}
 

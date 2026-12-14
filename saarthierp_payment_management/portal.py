@@ -36,12 +36,22 @@ from saarthierp_payment_management.workflow.store import FrappeStore
 
 PAGE_MAX = 50
 DASHBOARD_ITEMS = 5
+
+
+def _list_fields():
+	fields = list(LIST_FIELDS)
+	meta = frappe.get_meta(PAYMENT_ENTRY)
+	get_field = getattr(meta, "get_field", None)
+	if callable(get_field) and get_field("favouring_name"):
+		fields.append("favouring_name")
+	return fields
 LIST_FIELDS = ("name", "party", "party_name", "paid_amount", "paid_from_account_currency", "posting_date",
 	"company", "docstatus", "mode_of_payment")
 DETAIL_FIELDS = ("name", "docstatus", "payment_type", "company", "posting_date", "party_type", "party", "party_name",
 	"paid_from", "paid_to", "paid_amount", "received_amount", "paid_from_account_currency",
 	"paid_to_account_currency", "mode_of_payment", "reference_no", "reference_date", "remarks",
-	"total_allocated_amount", "unallocated_amount", "difference_amount", "owner", "creation", "modified")
+	"total_allocated_amount", "unallocated_amount", "difference_amount", "owner", "creation", "modified",
+	"favouring_name")
 REFERENCE_FIELDS = ("reference_doctype", "reference_name", "due_date", "total_amount", "outstanding_amount",
 	"allocated_amount")
 DEDUCTION_FIELDS = ("account", "cost_center", "amount", "description")
@@ -87,7 +97,7 @@ def _headers(names):
 	"""Payment Entry list fields for `names`, through the permission-scoped list API."""
 	if not names:
 		return {}
-	rows = frappe.get_list(PAYMENT_ENTRY, filters={"name": ["in", list(names)]}, fields=list(LIST_FIELDS),
+	rows = frappe.get_list(PAYMENT_ENTRY, filters={"name": ["in", list(names)]}, fields=_list_fields(),
 		limit_page_length=len(names))
 	return {r["name"]: dict(r) for r in rows}
 
@@ -195,7 +205,7 @@ def list_my_payments(start=0, limit=20):
 		return _fail(exc)
 	rows = frappe.get_list(PAYMENT_ENTRY,
 		filters={"owner": user, "docstatus": 0, "payment_type": "Pay", "party_type": "Supplier"},
-		fields=list(LIST_FIELDS), order_by="modified desc, name desc", limit_start=start, limit_page_length=limit + 1)
+		fields=_list_fields(), order_by="modified desc, name desc", limit_start=start, limit_page_length=limit + 1)
 	store = FrappeStore()
 	items = []
 	for row in rows[:limit]:

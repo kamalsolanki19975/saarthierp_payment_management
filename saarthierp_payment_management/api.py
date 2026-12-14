@@ -63,14 +63,14 @@ def _busy():
 	)
 
 
-def _act(action, payment_entry, expected_version, idempotency_key, comment=None, reason=None):
+def _act(action, payment_entry, expected_version, idempotency_key, comment=None, reason=None, checkpoints=None):
 	conflicts = (frappe.QueryDeadlockError, frappe.QueryTimeoutError, errors.TransactionAborted)
 	attempts = 1 if action in NO_AUTO_RETRY else 2
 	result = None
 	for _attempt in range(attempts):
 		try:
 			result = _run(engine.act, FrappeStore(), frappe.session.user, action, payment_entry, expected_version,
-				_key(idempotency_key), comment=comment, reason=reason)
+				_key(idempotency_key), comment=comment, reason=reason, checkpoints=checkpoints)
 			break
 		except conflicts:
 			frappe.db.rollback()
@@ -89,8 +89,8 @@ def submit_for_verification(payment_entry, expected_version=0, idempotency_key=N
 
 
 @frappe.whitelist(methods=["POST"])
-def verify(payment_entry, expected_version, idempotency_key=None, comment=None):
-	return _act(S.VERIFY, payment_entry, expected_version, idempotency_key, comment=comment)
+def verify(payment_entry, expected_version, idempotency_key=None, comment=None, checkpoints=None):
+	return _act(S.VERIFY, payment_entry, expected_version, idempotency_key, comment=comment, checkpoints=checkpoints)
 
 
 @frappe.whitelist(methods=["POST"])
@@ -99,8 +99,8 @@ def return_to_creator(payment_entry, expected_version, reason=None, idempotency_
 
 
 @frappe.whitelist(methods=["POST"])
-def approve(payment_entry, expected_version, idempotency_key=None, comment=None):
-	return _act(S.APPROVE, payment_entry, expected_version, idempotency_key, comment=comment)
+def approve(payment_entry, expected_version, idempotency_key=None, comment=None, checkpoints=None):
+	return _act(S.APPROVE, payment_entry, expected_version, idempotency_key, comment=comment, checkpoints=checkpoints)
 
 
 @frappe.whitelist(methods=["POST"])

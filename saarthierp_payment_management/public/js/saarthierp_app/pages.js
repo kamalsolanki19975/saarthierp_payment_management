@@ -46,7 +46,9 @@ const LIST_CONFIG = {
 export function listColumns(ctx, opts = {}) {
 	const cols = [
 		{ key: "payment", label: "Payment", sortable: false, render: (r) => h("div", {}, h("div", { class: "sx-cell-main" }, r.payment.name), h("div", { class: "sx-cell-sub" }, r.payment.mode_of_payment || r.payment.reference_no || "")) },
-		{ key: "supplier", label: "Supplier", sortable: true, render: (r) => h("div", {}, h("div", {}, r.payment.party_name || r.payment.party || "—"), h("div", { class: "sx-cell-sub" }, r.payment.party || "")) },
+		{ key: "supplier", label: "Supplier", sortable: true, render: (r) => h("div", {},
+			h("div", {}, r.payment.party_name || r.payment.party || "—"),
+			h("div", { class: "sx-cell-sub" }, [r.payment.party, r.payment.favouring_name ? `Favouring Name: ${r.payment.favouring_name}` : null].filter(Boolean).join(" · "))) },
 		{ key: "company", label: "Company", render: (r) => r.payment.company || "—" },
 		{ key: "posting_date", label: "Payment date", sortable: true, render: (r) => fmtDate(r.payment.posting_date) },
 		{ key: "amount", label: "Amount", num: true, sortable: true, render: (r) => h("span", { class: "sx-num" }, money(r.payment.paid_amount, r.payment.currency)) },

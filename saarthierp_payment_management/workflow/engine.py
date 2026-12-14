@@ -7,6 +7,7 @@ The production store is `workflow.store.FrappeStore`; tests use an in-memory dou
 	user_companies(user) -> set[str]                 # companies the user is explicitly permitted (fail-closed)
 	get_payment_entry(name, for_update=False) -> dict | None
 	        keys: name, owner, company, docstatus, payment_type, party_type, modified_by
+	get_payment_reference_doctypes(name) -> iterable[str]
 	payment_document(name) -> dict                   # full PE as stored (DB representation, parent row locked)
 	payment_snapshot_hash(name) -> str
 	has_doc_permission(user, name, ptype) -> bool    # standard Frappe permission on the Payment Entry
@@ -57,16 +58,23 @@ PLATFORM_ROLES = frozenset({ROLE_CREATOR, ROLE_VERIFIER, ROLE_APPROVER})
 STATE_FIELDS = (
 	"payment_entry", "company", "stage", "version", "cycle", "creator", "submitted_by", "last_submitted_on",
 	"stage_entered_on", "verification_status", "verifier", "verified_on", "verification_comment",
+	"quality_check", "quantity_check", "price_check", "ledger_check", "no_debit_note_applied",
+	"costing_check", "attachment_check",
 	"returned_by", "returned_on", "return_reason", "approval_status", "approver", "approved_on",
 	"approval_comment", "rejected_by", "rejected_on", "rejection_reason", "submission_status",
 	"submission_requested_on", "submission_attempts", "last_submission_attempt_on", "submission_error",
 	"snapshot_hash", "last_reset_on", "cycle_editors", "last_idempotency_key", "last_request_hash", "last_actor",
+)
+REVIEW_CHECKPOINT_FIELDS = (
+	"quality_check", "quantity_check", "price_check", "ledger_check", "no_debit_note_applied",
+	"costing_check", "attachment_check",
 )
 # Never returned by the API.
 INTERNAL_FIELDS = ("snapshot_hash", "submission_error", "cycle_editors", "last_idempotency_key", "last_request_hash",
 	"last_actor")
 CYCLE_FIELDS = (
 	"verifier", "verified_on", "verification_comment", "returned_by", "returned_on", "return_reason",
+	*REVIEW_CHECKPOINT_FIELDS,
 	"approver", "approved_on", "approval_comment", "rejected_by", "rejected_on", "rejection_reason",
 	"submission_error", "submission_requested_on",
 )
@@ -360,6 +368,9 @@ def summary(state, actor=None, roles=frozenset(), participants=None) -> dict:
 	if state is None:
 		return {"stage": S.DRAFT, "display_status": S.DRAFT, "version": 0, "cycle": 0, "allowed_actions": []}
 	out = {f: state.get(f) for f in STATE_FIELDS if f not in INTERNAL_FIELDS}
+	if not roles.intersection(REVIEW_ROLES) or state.get("stage") == S.DRAFT:
+		for field in REVIEW_CHECKPOINT_FIELDS:
+			out.pop(field, None)
 	err = state.get("submission_error")
 	try:
 		out["submission_error"] = json.loads(err) if isinstance(err, str) and err else err
@@ -428,7 +439,12 @@ def audit_history(store, actor, payment_entry, limit=50, start=0) -> list[dict]:
 	# Same result as filtering first and then slicing; still no total count.
 	page = store.list_audit(payment_entry, companies=sorted(companies), start=start, limit=limit)
 	visible = [ev for ev in page if ev.get("company") in companies]  # defence in depth: event-time company re-checked
-	return [{k: ev.get(k) for k in AUDIT_KEEP} for ev in visible]
+	result = [{k: ev.get(k) for k in AUDIT_KEEP} for ev in visible]
+	if not roles & REVIEW_ROLES:
+		for event in result:
+			if event.get("event_type") == S.VERIFY:
+				event["metadata"] = None
+	return result
 
 
 def list_workflows(store, actor, stage=None, limit=20, start=0, submission_status=None) -> list[dict]:
@@ -459,10 +475,12 @@ def list_workflows(store, actor, stage=None, limit=20, start=0, submission_statu
 
 # ---------------------------------------------------------------- actions
 
-def act(store, actor, action, payment_entry, expected_version, idempotency_key, comment=None, reason=None) -> dict:
+def act(store, actor, action, payment_entry, expected_version, idempotency_key, comment=None, reason=None,
+		checkpoints=None) -> dict:
 	_require_user(actor)
 	if action not in S.TRANSITIONS:
 		raise errors.InvalidInput("Unknown workflow action.", action="Use one of: " + ", ".join(S.USER_ACTIONS) + ".")
+	checkpoints = _check_checkpoints(action, checkpoints)
 	from_states, role_key, needs_reason = S.TRANSITIONS[action]
 	key = rules.check_idempotency_key(idempotency_key)
 	version = rules.check_expected_version(expected_version)
@@ -470,7 +488,7 @@ def act(store, actor, action, payment_entry, expected_version, idempotency_key, 
 	reason = rules.clean_reason(reason) if needs_reason else None
 	if action not in (S.VERIFY, S.APPROVE):
 		comment = None  # returns and rejections carry a mandatory reason instead
-	rhash = rules.request_hash(action, payment_entry, version, comment, reason)
+	rhash = rules.request_hash(action, payment_entry, version, comment, reason, checkpoints)
 
 	roles = store.user_roles(actor)
 	if ROLE_BY_KEY[role_key] not in roles:
@@ -540,6 +558,12 @@ def act(store, actor, action, payment_entry, expected_version, idempotency_key, 
 
 		if role_key == "approver":
 			rules.require_separation(actor, state.get("creator"), cycle_participants(store, state))
+		if action in (S.VERIFY, S.APPROVE):
+			required = _required_checkpoints(store, payment_entry)
+			if checkpoints is not None and set(checkpoints) - set(required):
+				raise errors.InvalidInput("The checklist contains checkpoints that do not apply to this payment.")
+			values = checkpoints if action == S.VERIFY else state
+			_require_complete_checkpoints(required, values, action)
 		if action == S.RETRY_SUBMISSION and not store.has_doc_permission(actor, payment_entry, "submit"):
 			# P20-W2: permissions are revalidated before any new accounting attempt.
 			raise errors.NotPermitted(
@@ -550,7 +574,7 @@ def act(store, actor, action, payment_entry, expected_version, idempotency_key, 
 		if is_new:
 			state = _new_state(pe, now)
 		before_stage = state["stage"]
-		events = _apply(store, action, state, actor, now, comment, reason, payment_entry, pe)
+		events = _apply(store, action, state, actor, now, comment, reason, payment_entry, pe, checkpoints)
 		events[0].update(idempotency_key=key, request_hash=rhash)
 		state.update(version=current_version + 1, last_idempotency_key=key, last_request_hash=rhash, last_actor=actor)
 		try:
@@ -597,6 +621,55 @@ def _replay_if_known(store, state, key, actor, rhash, payment_entry):
 			action="Reload the payment and try again (a new key is generated automatically).",
 		)
 	return {"ok": True, "replayed": True, "workflow": summary(state)}
+
+
+def _check_checkpoints(action, values):
+	if values is None:
+		return None
+	if action == S.APPROVE:
+		raise errors.InvalidInput("Review checkpoints are read-only during approval.")
+	if action != S.VERIFY or not isinstance(values, dict):
+		raise errors.InvalidInput("Review checkpoints may only be supplied when verifying.")
+	if set(values) - set(REVIEW_CHECKPOINT_FIELDS):
+		raise errors.InvalidInput("The verification checklist contains an unknown checkpoint.")
+	checked = {}
+	for field, value in values.items():
+		if isinstance(value, bool):
+			checked[field] = value
+		elif value in (0, 1, "0", "1"):
+			checked[field] = value in (1, "1")
+		else:
+			raise errors.InvalidInput("Verification checkpoints must be checked or unchecked.")
+	return checked
+
+
+def _required_checkpoints(store, payment_entry):
+	reference_types = set(store.get_payment_reference_doctypes(payment_entry) or ())
+	required = set()
+	if "Purchase Invoice" in reference_types:
+		required.update(("quality_check", "quantity_check", "price_check", "ledger_check", "no_debit_note_applied"))
+	if "Purchase Order" in reference_types:
+		required.update(("price_check", "costing_check", "attachment_check"))
+	return tuple(field for field in REVIEW_CHECKPOINT_FIELDS if field in required)
+
+
+def _require_complete_checkpoints(required, values, action):
+	values = values or {}
+	if action == S.VERIFY and set(values) - set(required):
+		raise errors.InvalidInput("The checklist contains checkpoints that do not apply to this payment.")
+	if not required:
+		return
+	missing = [field for field in required if values.get(field) not in (True, 1, "1")]
+	if missing:
+		next_step = ("Check all applicable checkpoints before you verify." if action == S.VERIFY
+			else "Ask the verifier to complete all applicable checkpoints before approval.")
+		raise errors.InvalidInput(
+			"All applicable review checkpoints are mandatory.",
+			why="Every applicable checkpoint must be checked before this payment can continue.",
+			action=next_step,
+			details={"missing_checkpoints": missing},
+			code="CHECKPOINTS_REQUIRED",
+		)
 
 
 def _check_creator(store, actor, pe, state):
@@ -652,7 +725,7 @@ def _invalid_transition(action, stage):
 	)
 
 
-def _apply(store, action, state, actor, now, comment, reason, payment_entry, pe) -> list[dict]:
+def _apply(store, action, state, actor, now, comment, reason, payment_entry, pe, checkpoints=None) -> list[dict]:
 	stage = state["stage"]
 	if action == S.SUBMIT_FOR_VERIFICATION:
 		state["cycle"] = (state["cycle"] or 0) + 1
@@ -667,10 +740,13 @@ def _apply(store, action, state, actor, now, comment, reason, payment_entry, pe)
 			snapshot_hash=store.payment_snapshot_hash(payment_entry))
 		return [_event(state, action, actor, now, stage, S.PENDING_VERIFICATION)]
 	if action == S.VERIFY:
+		if checkpoints is not None:
+			state.update({field: checkpoints.get(field) for field in REVIEW_CHECKPOINT_FIELDS})
 		state.update(verification_status="Completed", verifier=actor, verified_on=now, verification_comment=comment,
 			approval_status="Pending", stage=S.PENDING_APPROVAL, stage_entered_on=now)
 		return [
-			_event(state, action, actor, now, stage, S.VERIFICATION_COMPLETED, comment=comment),
+			_event(state, action, actor, now, stage, S.VERIFICATION_COMPLETED, comment=comment,
+				metadata={"checkpoints": checkpoints} if checkpoints is not None else None),
 			_event(state, S.EV_ROUTED_TO_APPROVAL, actor, now, S.VERIFICATION_COMPLETED, S.PENDING_APPROVAL),
 		]
 	if action == S.RETURN:

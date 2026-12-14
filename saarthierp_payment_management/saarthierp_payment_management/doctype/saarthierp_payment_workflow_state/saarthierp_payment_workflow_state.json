@@ -26,6 +26,14 @@
   "verifier",
   "verified_on",
   "verification_comment",
+  "section_review_checklist",
+  "quality_check",
+  "quantity_check",
+  "price_check",
+  "ledger_check",
+  "no_debit_note_applied",
+  "costing_check",
+  "attachment_check",
   "column_break_verification",
   "returned_by",
   "returned_on",
@@ -192,6 +200,68 @@
    "fieldname": "verification_comment",
    "fieldtype": "Small Text",
    "label": "Verification Comment",
+   "read_only": 1
+  },
+  {
+   "fieldname": "section_review_checklist",
+   "fieldtype": "Section Break",
+   "hidden": 1,
+   "label": "Review Checklist"
+  },
+  {
+   "default": "0",
+   "fieldname": "quality_check",
+   "fieldtype": "Check",
+   "hidden": 1,
+   "label": "Quality Check",
+   "read_only": 1
+  },
+  {
+   "default": "0",
+   "fieldname": "quantity_check",
+   "fieldtype": "Check",
+   "hidden": 1,
+   "label": "Quantity Check",
+   "read_only": 1
+  },
+  {
+   "default": "0",
+   "fieldname": "price_check",
+   "fieldtype": "Check",
+   "hidden": 1,
+   "label": "Price Check",
+   "read_only": 1
+  },
+  {
+   "default": "0",
+   "fieldname": "ledger_check",
+   "fieldtype": "Check",
+   "hidden": 1,
+   "label": "Ledger Check",
+   "read_only": 1
+  },
+  {
+   "default": "0",
+   "fieldname": "no_debit_note_applied",
+   "fieldtype": "Check",
+   "hidden": 1,
+   "label": "No Debit Note Applied",
+   "read_only": 1
+  },
+  {
+   "default": "0",
+   "fieldname": "costing_check",
+   "fieldtype": "Check",
+   "hidden": 1,
+   "label": "Costing Check",
+   "read_only": 1
+  },
+  {
+   "default": "0",
+   "fieldname": "attachment_check",
+   "fieldtype": "Check",
+   "hidden": 1,
+   "label": "Attachment Check",
    "read_only": 1
   },
   {

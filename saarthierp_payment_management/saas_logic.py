@@ -317,17 +317,34 @@ def validate_new_payment(raw: dict, allowed_companies) -> dict:
 		seen.add(inv)
 		alloc = clean_amount(item.get("allocated_amount"), "allocated amount", allow_none=False, positive=True)
 		allocations.append({"invoice": inv, "allocated_amount": alloc})
+	purchase_order_allocations = []
+	seen_purchase_orders = set()
+	order_items = raw.get("purchase_order_allocations") or []
+	if not isinstance(order_items, list) or len(order_items) > 100:
+		raise errors.InvalidInput("Invalid purchase order allocations.")
+	for item in order_items:
+		if not isinstance(item, dict):
+			raise errors.InvalidInput("Invalid purchase order allocation.")
+		order = clean_name(item.get("purchase_order"), "purchase order")
+		if order in seen_purchase_orders:
+			raise errors.InvalidInput("The same purchase order is allocated twice.", details={"purchase_order": order})
+		seen_purchase_orders.add(order)
+		alloc = clean_amount(item.get("allocated_amount"), "advance amount", allow_none=False, positive=True)
+		purchase_order_allocations.append({"purchase_order": order, "allocated_amount": alloc})
 	if kind == "invoice" and not allocations:
 		raise errors.InvalidInput("Select at least one invoice to pay.", action="Or choose an advance payment.")
 	if kind == "advance" and allocations:
 		raise errors.InvalidInput("An advance payment has no invoice allocations.")
-	allocated = sum((a["allocated_amount"] for a in allocations), Decimal(0))
+	if kind != "advance" and purchase_order_allocations:
+		raise errors.InvalidInput("Purchase orders can only be selected for an advance payment.")
+	allocated = sum((a["allocated_amount"] for a in (allocations or purchase_order_allocations)), Decimal(0))
 	if allocated > amount:
 		raise errors.InvalidInput("The allocated total exceeds the payment amount.",
 			details={"allocated": float(allocated), "amount": float(amount)})
 	return {"company": company, "kind": kind, "supplier": supplier, "mode_of_payment": mode,
 		"posting_date": posting_date, "paid_amount": amount, "reference_no": reference_no,
 		"reference_date": reference_date, "remarks": (remarks or "").strip() or None, "allocations": allocations,
+		"purchase_order_allocations": purchase_order_allocations,
 		"unallocated": amount - allocated}
 
 
@@ -346,6 +363,30 @@ def check_allocations_against_invoices(allocations, invoices: dict, supplier, co
 		if a["allocated_amount"] > outstanding:
 			raise errors.InvalidInput("An allocation exceeds the invoice's outstanding amount.",
 				details={"invoice": a["invoice"], "outstanding": float(outstanding)})
+
+
+def check_purchase_order_allocations(allocations, purchase_orders: dict, supplier, company, company_currency):
+	"""Ensure selected PO advances belong to this supplier/company and do not exceed the remaining PO balance."""
+	for allocation in allocations:
+		order = purchase_orders.get(allocation["purchase_order"])
+		if (not order or order.get("supplier") != supplier or order.get("company") != company
+				or order.get("docstatus") != 1 or order.get("status") == "Closed"
+				or abs(Decimal("100") - _money(order.get("per_billed"))) <= Decimal("0.01")):
+			raise errors.InvalidInput("A purchase order could not be used for this payment.",
+				why="It is not open for advances, is not submitted, or belongs to another supplier or company.",
+				details={"purchase_order": allocation["purchase_order"]})
+		if order.get("currency") != company_currency:
+			raise errors.InvalidInput("A purchase order uses a different currency.",
+				why="This application does not support multi-currency payments.",
+				details={"purchase_order": allocation["purchase_order"]})
+		total = _money(order.get("base_rounded_total") or order.get("base_grand_total"))
+		outstanding = total - _money(order.get("advance_paid"))
+		if outstanding <= 0:
+			raise errors.InvalidInput("A purchase order has no advance balance remaining.",
+				details={"purchase_order": allocation["purchase_order"]})
+		if allocation["allocated_amount"] > outstanding:
+			raise errors.InvalidInput("An advance exceeds the purchase order's remaining balance.",
+				details={"purchase_order": allocation["purchase_order"], "outstanding": float(outstanding)})
 
 
 def invoice_party_account(allocations, invoices):

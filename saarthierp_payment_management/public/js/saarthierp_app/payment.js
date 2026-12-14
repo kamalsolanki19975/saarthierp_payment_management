@@ -6,7 +6,7 @@ import {
 } from "./components.js";
 import { openItemsTables, paidInvoicesTable } from "./pages.js";
 
-const VERIFIED_PRINT_STAGES = new Set(["Pending Approval", "Approved", "Submitted", "Accounting Submission Failed"]);
+const POST_APPROVAL_STAGES = new Set(["Approved", "Submitted", "Accounting Submission Failed"]);
 
 function printViewUrl(name, format, triggerPrint) {
 	const q = new URLSearchParams({ doctype: "Payment Entry", name, format: format || "Standard", no_letterhead: "0" });
@@ -98,6 +98,7 @@ export async function runAction(app, actionId, payment, wf, opts = {}) {
 	const args = { payment_entry: payment, expected_version: wf.version || 0, idempotency_key: newKey() };
 	if (spec.reason) args.reason = answer.reason;
 	if (spec.comment && answer.comment) args.comment = answer.comment;
+	if (["verify", "approve"].includes(actionId) && opts.checkpoints) args.checkpoints = opts.checkpoints;
 	const r = await apiPost(ACTION_API + spec.endpoint, args);
 	const outcome = actionOutcome(r);
 	if (outcome === "auth") app.handleAuth(r);
@@ -145,29 +146,60 @@ export function renderPayment(app, root, res) {
 	const p = res.payment;
 	const wf = res.workflow;
 	const ppl = res.people || {};
+	const hasReference = (doctype) => (p.references || []).some((r) => r.reference_doctype === doctype);
+	const checkpointKeys = [];
+	if (hasReference("Purchase Invoice")) checkpointKeys.push("quality_check", "quantity_check", "price_check", "ledger_check", "no_debit_note_applied");
+	if (hasReference("Purchase Order")) checkpointKeys.push("price_check", "costing_check", "attachment_check");
+	const activeCheckpointKeys = [...new Set(checkpointKeys)].filter((key) => Object.hasOwn(wf, key));
+	const allowedActions = wf.allowed_actions || [];
+	const checkpointAction = activeCheckpointKeys.length > 0
+		? ["verify", "approve"].find((action) => allowedActions.includes(action)) || null
+		: null;
+	const checkpointsEditable = checkpointAction === "verify";
+	const checkpointDraft = Object.fromEntries(activeCheckpointKeys.map((key) => [key, Boolean(wf[key])]));
+	const allCheckpointsChecked = () => activeCheckpointKeys.every((key) => checkpointDraft[key] === true);
+	let gatedReviewButton = null;
+	const syncReviewButton = () => {
+		if (!gatedReviewButton) return;
+		const blocked = activeCheckpointKeys.length > 0 && !allCheckpointsChecked();
+		const tip = blocked ? "Check all applicable review checkpoints before continuing." : "";
+		gatedReviewButton.disabled = blocked;
+		gatedReviewButton.setAttribute("aria-disabled", String(blocked));
+		gatedReviewButton.setAttribute("data-tip", tip);
+		gatedReviewButton.setAttribute("title", tip);
+	};
 	const cur = p.paid_from_account_currency;
 	const reload = () => paymentPage(app, root, p.name);
 	const actionBar = h("div", { class: "sx-actions" });
-	const allowed = (wf.allowed_actions || []).filter((a) => ACTIONS[a]);
+	const allowed = allowedActions.filter((a) => ACTIONS[a]);
 	for (const a of allowed) {
 		const spec = ACTIONS[a];
-		const disabled = a === "retry_submission" && !res.financial_writes_enabled;
-		const b = button(spec.label, { variant: spec.variant, icon: spec.icon, disabled, tip: disabled ? "Posting to accounts is disabled on this site." : null,
+		const checkpointBlocked = activeCheckpointKeys.length > 0 && ["verify", "approve"].includes(a) && !allCheckpointsChecked();
+		const disabled = (a === "retry_submission" && !res.financial_writes_enabled) || checkpointBlocked;
+		const tip = a === "retry_submission" && !res.financial_writes_enabled
+			? "Posting to accounts is disabled on this site."
+			: checkpointBlocked ? (a === "approve"
+				? "The verifier must complete all applicable checkpoints before approval."
+				: "Check all applicable review checkpoints before continuing.") : null;
+		const b = button(spec.label, { variant: spec.variant, icon: spec.icon, disabled, tip,
 			onClick: async () => {
 				setLoading(b, true);
-				const outcome = await runAction(app, a, p.name, wf);
+				const outcome = await runAction(app, a, p.name, wf, {
+					checkpoints: a === "verify" && checkpointsEditable ? checkpointDraft : undefined,
+				});
 				setLoading(b, false);
 				if (outcome && outcome !== "auth") reload();
 			} });
+		if (a === "verify" || a === "approve") gatedReviewButton = b;
 		actionBar.appendChild(b);
 	}
-	const canPrint = res.can_print === true || (res.can_print === undefined && VERIFIED_PRINT_STAGES.has(wf.stage));
+	const canPrint = POST_APPROVAL_STAGES.has(wf.stage) && res.can_print !== false;
 	if (canPrint) {
 		actionBar.appendChild(button("Print", { icon: "print", variant: "ghost", onClick: () => openPrintPreview(p, res) }));
-	}
-	if (p.party_type === "Supplier" && p.party && p.company) {
-		actionBar.appendChild(button("Supplier Ledger", { icon: "file", variant: "ghost", onClick: () => openLedgerReport("supplier") }));
-		actionBar.appendChild(button("General Ledger", { icon: "file", variant: "ghost", onClick: () => openLedgerReport("general") }));
+		if (p.party_type === "Supplier" && p.party && p.company) {
+			actionBar.appendChild(button("Supplier Ledger", { icon: "file", variant: "ghost", onClick: () => openLedgerReport("supplier") }));
+			actionBar.appendChild(button("General Ledger", { icon: "file", variant: "ghost", onClick: () => openLedgerReport("general") }));
+		}
 	}
 	const canEditInErp = p.docstatus === 0 && (wf.stage === "Draft" || wf.stage === "Returned by Verifier");
 	if (canEditInErp && (wf.creator ? wf.creator === app.session.user : p.owner === app.session.user)) {
@@ -178,7 +210,8 @@ export function renderPayment(app, root, res) {
 		h("div", { style: "min-width:0" },
 			h("div", { class: "sx-actions", style: "margin-bottom:6px" }, h("span", { class: "sx-muted" }, p.name), stageBadge(wf.stage, wf.display_status), p.docstatus === 1 ? badge("Posted", "success", true) : p.docstatus === 2 ? badge("Cancelled", "", true) : badge("Not posted", "", true)),
 			h("div", { class: "sx-amount-xl sx-num" }, money(p.paid_amount, cur)),
-			h("div", { class: "sx-sub", style: "margin-top:2px" }, "to ", h("a", { href: path("supplier", p.party), "data-link": "1" }, p.party_name || p.party), ` · ${p.company} · ${fmtDate(p.posting_date)}`)),
+			h("div", { class: "sx-sub", style: "margin-top:2px" }, "to ", h("a", { href: path("supplier", p.party), "data-link": "1" }, p.party_name || p.party),
+				p.favouring_name ? ` · Favouring Name: ${p.favouring_name}` : null, ` · ${p.company} · ${fmtDate(p.posting_date)}`)),
 		actionBar);
 
 	const banners = [];
@@ -358,13 +391,18 @@ export function renderPayment(app, root, res) {
 		toast(`Downloaded ${rows.length} ledger rows.`, "success");
 	}
 	const renderTab = () => {
-		mount(tabBar, tabs([["details", "Details"], ["allocation", "Invoices", (p.references || []).length],
-			["supplier", "Supplier"], ["documents", "Documents", (res.attachments || []).length],
-			["activity", "Activity", events.length + (nextStart ? "+" : "")]], tab, (id) => { tab = id; renderTab(); }));
+		const documentCount = (res.attachments || []).length + (res.purchase_order_attachments || []).length;
+		const tabItems = [["details", "Details"], ["allocation", "Invoices", (p.references || []).length],
+			["supplier", "Supplier"], ["documents", "Documents", documentCount],
+			...(activeCheckpointKeys.length ? [["checklist", "Review checklist"]] : []),
+			["activity", "Activity", events.length + (nextStart ? "+" : "")]];
+		mount(tabBar, tabs(tabItems, tab, (id) => { tab = id; renderTab(); }));
 		if (tab === "details") mount(tabBody, detailsTab(p, res));
 		else if (tab === "allocation") mount(tabBody, allocationTab(p, res));
 		else if (tab === "supplier") mount(tabBody, supplierTab(app, res, open));
 		else if (tab === "documents") mount(tabBody, documentsTab(res));
+		else if (tab === "checklist") mount(tabBody, checklistTab(activeCheckpointKeys, checkpointDraft,
+			checkpointsEditable, syncReviewButton));
 		else {
 			const more = nextStart ? button("Show more history", { onClick: async (e) => {
 				const btn = e.currentTarget;
@@ -442,23 +480,64 @@ function supplierTab(app, res, open) {
 	return h("div", { style: "display:grid;gap:18px" },
 		h("div", { style: "display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap" },
 			h("dl", { class: "sx-dl" }, h("dt", {}, "Supplier"), h("dd", {}, s.supplier_name || res.payment.party_name || res.payment.party),
+				h("dt", {}, "Favouring Name"), h("dd", {}, res.payment.favouring_name || "—"),
 				h("dt", {}, "Group"), h("dd", {}, s.supplier_group || "—"), h("dt", {}, "Type"), h("dd", {}, s.supplier_type || "—"), h("dt", {}, "Country"), h("dd", {}, s.country || "—")),
 			h("a", { class: "sx-btn sm", href: path("supplier", res.payment.party), "data-link": "1" }, "Supplier profile")),
 		h("div", {}, h("h3", { class: "sx-h3" }, "Outstanding invoices (this company)"), open.invoices),
 		h("div", {}, h("h3", { class: "sx-h3" }, "Previous advances with unallocated balance"), open.advances));
 }
 
+function checklistTab(keys, draft, editable, onChange) {
+	const labels = {
+		quality_check: "Quality Check",
+		quantity_check: "Quantity Check",
+		price_check: "Price Check",
+		ledger_check: "Ledger Check",
+		no_debit_note_applied: "No Debit Note Applied",
+		costing_check: "Costing Check",
+		attachment_check: "Attachment Check",
+	};
+	return h("div", { style: "display:grid;gap:12px" },
+		h("p", { class: "sx-muted", style: "margin:0" }, editable
+			? "Every applicable checkpoint is mandatory. Check them all before choosing Verify; they become read-only after verification."
+			: "Verification checkpoints are read-only after verification; these are the values saved by the verifier."),
+		h("div", { style: "display:grid;gap:8px" }, keys.map((key) => h("label", {
+			style: "display:flex;align-items:center;gap:10px;padding:10px 12px;border:1px solid var(--sx-border);border-radius:8px",
+		}, h("input", { type: "checkbox", checked: Boolean(draft[key]), disabled: !editable,
+			"aria-label": labels[key], on: { change: (event) => { draft[key] = event.currentTarget.checked; onChange(); } } }),
+		h("span", {}, labels[key])))));
+}
+
 function documentsTab(res) {
-	const files = res.attachments || [];
-	if (!files.length) return emptyState("No supporting documents", "Files attached to the Payment Entry in SaarthiERP appear here.", null, "file");
-	return h("div", { style: "display:grid;gap:8px" }, files.map((f) => {
+	const groups = [
+		["Payment Entry attachments", res.attachments || []],
+		...groupPurchaseOrderFiles(res.purchase_order_attachments || []),
+	].filter(([, files]) => files.length);
+	if (!groups.length) return emptyState("No supporting documents", "Files attached to the Payment Entry or its Purchase Orders appear here.", null, "file");
+	return h("div", { style: "display:grid;gap:18px" }, groups.map(([title, files]) => h("section", { style: "display:grid;gap:8px" },
+		h("h3", { class: "sx-h3", style: "margin:0" }, title),
+		files.map((f) => {
 		const safe = typeof f.file_url === "string" && /^\/(private\/)?files\//.test(f.file_url);
-		const isImg = safe && /\.(png|jpe?g|gif|webp)$/i.test(f.file_url);
+		const previewUrl = safe ? f.file_url.split("?")[0] : "";
+		const isImg = safe && /\.(png|jpe?g|gif|webp)$/i.test(previewUrl);
+		const isPdf = safe && /\.pdf$/i.test(previewUrl);
 		return h("div", { class: "sx-file" }, icon("file"),
-			h("div", { style: "flex:1;min-width:0" }, h("div", { class: "sx-cell-main", style: "overflow:hidden;text-overflow:ellipsis" }, f.file_name || f.file_url), h("div", { class: "sx-cell-sub" }, `${f.is_private ? "Private" : "Public"} · ${fmtDateTime(f.creation)}`)),
-			isImg ? h("img", { src: f.file_url, alt: "", style: "width:44px;height:44px;object-fit:cover;border-radius:6px;border:1px solid var(--sx-border)" }) : null,
+			h("div", { style: "flex:1;min-width:0" }, h("div", { class: "sx-cell-main", style: "overflow:hidden;text-overflow:ellipsis" }, f.file_name || f.file_url), h("div", { class: "sx-cell-sub" }, `${f.purchase_order ? `${f.purchase_order} · ` : ""}${f.is_private ? "Private" : "Public"} · ${fmtDateTime(f.creation)}`)),
+			isImg || isPdf ? h("details", {}, h("summary", {}, "Preview"),
+				isImg ? h("img", { src: f.file_url, alt: f.file_name || "Attachment preview", loading: "lazy", style: "display:block;max-width:100%;max-height:520px;margin-top:8px" })
+					: h("iframe", { src: f.file_url, title: f.file_name || "PDF attachment preview", loading: "lazy", style: "width:min(100%,760px);height:520px;margin-top:8px;border:1px solid var(--sx-border)" })) : null,
 			safe ? h("a", { class: "sx-btn sm", href: f.file_url, target: "_blank", rel: "noopener" }, "Open") : null);
-	}));
+	}))));
+}
+
+function groupPurchaseOrderFiles(files) {
+	const orders = new Map();
+	for (const file of files) {
+		const key = file.purchase_order || "Purchase Order";
+		if (!orders.has(key)) orders.set(key, []);
+		orders.get(key).push(file);
+	}
+	return [...orders].map(([order, rows]) => [`Purchase Order ${order} attachments`, rows]);
 }
 
 // ------------------------------------------------------------------ new payment (draft)
@@ -480,8 +559,9 @@ export function accountMissing(modes, modeName, company) {
 	return Boolean(mode && mode.account_configured && company && mode.account_configured[company] === false);
 }
 
-export function validateDraft(st, extraSpecs = [], modes = []) {
+export function validateDraft(st, extraSpecs = [], modes = [], favouringNameRequired = false) {
 	const errs = {};
+	if (favouringNameRequired && !st.favouring_name) errs.favouring_name = "Favouring Name is required by your organisation.";
 	if (referenceRequired(modes, st.mode_of_payment, st.company)) {
 		if (!st.reference_no) errs.reference_no = "Required: this mode pays from a bank account.";
 		if (!st.reference_date) errs.reference_date = "Required: this mode pays from a bank account.";
@@ -504,7 +584,14 @@ export function validateDraft(st, extraSpecs = [], modes = []) {
 		if (!(a > 0)) errs.allocations = `Enter an amount for ${r.name}.`;
 		else if (a > Number(r.outstanding_amount) + 0.001) errs.allocations = `${r.name}: allocation exceeds the outstanding amount.`;
 	}
-	if (amount > 0 && allocationTotals(st.rows) > amount + 0.001) errs.allocations = "Allocated total exceeds the payment amount.";
+	const selectedPurchaseOrders = st.kind === "advance" ? (st.purchase_orders || []).filter((r) => r.selected) : [];
+	for (const r of selectedPurchaseOrders) {
+		const a = Number(r.allocated);
+		if (!(a > 0)) errs.allocations = `Enter an advance amount for ${r.name}.`;
+		else if (a > Number(r.outstanding_amount) + 0.001) errs.allocations = `${r.name}: advance exceeds the remaining PO balance.`;
+	}
+	const allocated = st.kind === "advance" ? allocationTotals(selectedPurchaseOrders) : allocationTotals(st.rows);
+	if (amount > 0 && allocated > amount + 0.001) errs.allocations = "Allocated total exceeds the payment amount.";
 	return errs;
 }
 
@@ -518,8 +605,9 @@ export async function newPaymentPage(app, root) {
 	const st = { company: ctx.companies.length === 1 ? ctx.companies[0].name : "", supplier: "", supplier_name: "", mode_of_payment: "", posting_date: ctx.today,
 		kind: "invoice", paid_amount: "", reference_no: "", reference_date: "", remarks: "", rows: [], advances: [], debit_notes: [],
 		paid_invoices: [], purchase_orders: [], purchase_orders_has_more: false, purchase_orders_available: false,
-		purchase_orders_loading: false, purchase_orders_error: null, purchase_order_request: 0, extra: {} };
+		purchase_orders_loading: false, purchase_orders_error: null, purchase_order_request: 0, extra: {}, favouring_name: "" };
 	const extraSpecs = ctx.extra_fields || [];
+	const favouringNameSpec = ctx.favouring_name;
 	if ((ctx.unsupported_fields || []).length) {
 		return mount(root, emptyState("Create this payment in SaarthiERP", `Your organisation requires fields this application cannot collect yet: ${ctx.unsupported_fields.join(", ")}.`,
 			h("a", { class: "sx-btn", href: "/desk/payment-entry/new", target: "_blank", rel: "noopener" }, icon("external"), "Open SaarthiERP"), "file"));
@@ -533,6 +621,10 @@ export async function newPaymentPage(app, root) {
 	supInput.setAttribute("aria-autocomplete", "list");
 	const supList = h("div", { class: "sx-menu", style: "display:none;left:0;right:auto;width:100%;max-height:260px;overflow-y:auto", role: "listbox" });
 	const supWrap = h("div", { class: "sx-rel" }, supInput, supList);
+	const favouringNameInput = favouringNameSpec ? input({ placeholder: "Favouring Name", maxlength: 140 }) : null;
+	if (favouringNameInput) {
+		favouringNameInput.addEventListener("input", () => { st.favouring_name = favouringNameInput.value.trim(); });
+	}
 	const dateIn = input({ type: "date", value: st.posting_date });
 	dateIn.addEventListener("change", () => { st.posting_date = dateIn.value; });
 	const amountIn = input({ num: true, placeholder: "0.00" });
@@ -552,6 +644,10 @@ export async function newPaymentPage(app, root) {
 		reference_no: field("Reference / UTR no.", refNo, { hint: "Required when the payment is made from a bank account." }),
 		reference_date: field("Reference date", refDate),
 	};
+	if (favouringNameSpec) {
+		fields.favouring_name = field(favouringNameSpec.label || "Favouring Name", favouringNameInput,
+			{ required: Boolean(favouringNameSpec.required) });
+	}
 	function refreshReference() {
 		const missing = accountMissing(ctx.modes_of_payment, st.mode_of_payment, st.company);
 		fields.mode_of_payment.setError(missing ? "This mode of payment has no default account for the company." : "");
@@ -624,7 +720,9 @@ export async function newPaymentPage(app, root) {
 		if (!r.ok) return;
 		supList.style.display = r.items.length ? "block" : "none";
 		mount(supList, r.items.map((s) => h("button", { type: "button", class: "sx-menu-item", role: "option", on: { click: () => {
-			st.supplier = s.name; st.supplier_name = s.supplier_name; supInput.value = `${s.supplier_name} (${s.name})`; supList.style.display = "none"; loadOpen();
+			st.supplier = s.name; st.supplier_name = s.supplier_name;
+			if (favouringNameInput) { st.favouring_name = s.supplier_name || ""; favouringNameInput.value = st.favouring_name; }
+			supInput.value = `${s.supplier_name} (${s.name})`; supList.style.display = "none"; loadOpen();
 		} } }, h("span", {}, s.supplier_name, h("span", { class: "sx-muted" }, " · " + s.name)), s.on_hold ? badge("On hold", "warning") : null)));
 	}, 300);
 	supInput.addEventListener("input", () => { st.supplier = ""; searchSup(); });
@@ -676,7 +774,9 @@ export async function newPaymentPage(app, root) {
 			renderInvoices();
 			return;
 		}
-		st.purchase_orders = append ? st.purchase_orders.concat(r.purchase_orders || []) : (r.purchase_orders || []);
+		const orders = (r.purchase_orders || []).map((order) => ({ ...order, selected: false,
+			allocated: order.outstanding_amount }));
+		st.purchase_orders = append ? st.purchase_orders.concat(orders) : orders;
 		st.purchase_orders_has_more = !!r.purchase_orders_has_more;
 		st.purchase_orders_available = !!r.purchase_orders_available;
 		renderInvoices();
@@ -689,7 +789,7 @@ export async function newPaymentPage(app, root) {
 			return mount(invHost, h("p", { class: "sx-muted", style: "margin:0" }, "Choose a company and supplier to see outstanding invoices, debit notes and previous advances."));
 		}
 		const invoiceList = st.kind === "advance"
-			? alertBox("info", "Advance payment.", "The full amount is recorded as an unallocated advance to the supplier. It can be matched to invoices later in SaarthiERP.")
+			? alertBox("info", "Advance payment.", "Select purchase orders below to link this advance to them. Any amount not allocated to a purchase order remains unallocated for later use.")
 			: !st.rows.length ? emptyState("No outstanding invoices", "This supplier has no submitted purchase invoices with a balance in this company. Use an advance payment instead.", null, "file")
 				: table([
 			{ key: "sel", label: "Pay", render: (r) => { const cb = h("input", { type: "checkbox", checked: r.selected, "aria-label": "Pay " + r.name }); cb.addEventListener("change", () => { r.selected = cb.checked; renderSummary(); }); return cb; } },
@@ -723,13 +823,36 @@ export async function newPaymentPage(app, root) {
 			h("h3", { class: "sx-h3" }, "Supplier purchase orders"), skeletonBlock(3));
 		if (!st.purchase_orders_available && !st.purchase_orders_loading) return null;
 		const content = st.purchase_orders.length ? table([
+			{ key: "sel", label: "Select", render: (r) => {
+				const supportedCurrency = r.currency === currency();
+				const cb = h("input", { type: "checkbox", checked: r.selected,
+					disabled: !(Number(r.outstanding_amount) > 0) || !supportedCurrency,
+					"aria-label": "Advance against " + r.name });
+				cb.addEventListener("change", () => { r.selected = cb.checked; renderInvoices(); renderSummary(); });
+				return cb;
+			} },
 			{ key: "name", label: "Purchase order", render: (r) => r.name },
 			{ key: "date", label: "Date", render: (r) => fmtDate(r.transaction_date) },
 			{ key: "schedule", label: "Schedule date", render: (r) => fmtDate(r.schedule_date) },
-			{ key: "status", label: "Status", render: (r) => r.status || "—" },
-			{ key: "total", label: "Amount", num: true, render: (r) => money(r.grand_total, r.currency) },
+			{ key: "status", label: "Status", render: (r) => r.currency === currency() ? (r.status || "—") : "Unsupported currency" },
+			{ key: "outstanding", label: "Remaining PO balance", num: true,
+				render: (r) => money(r.outstanding_amount, r.currency) },
+			{ key: "advance", label: "Advance amount", num: true, render: (r) => {
+				const i = input({ num: true, value: r.allocated });
+				i.setAttribute("aria-label", "Advance amount for " + r.name);
+				i.style.width = "130px";
+				i.disabled = !(Number(r.outstanding_amount) > 0) || r.currency !== currency();
+				i.addEventListener("input", () => {
+					r.allocated = i.value;
+					if (Number(i.value) > 0) r.selected = true;
+					renderSummary();
+				});
+				return i;
+			} },
 		], st.purchase_orders, { cards: false }) : emptyState("No submitted purchase orders", "No purchase orders for this supplier are available in the selected company.", null, "file");
 		return h("div", { style: "margin-top:16px" }, h("h3", { class: "sx-h3" }, "Supplier purchase orders"),
+			h("p", { class: "sx-muted", style: "font-size:12px;margin:0 0 8px" },
+				"Select a purchase order and enter the deposit amount to link it to the draft payment."),
 			content,
 			st.purchase_orders_loading && st.purchase_orders.length ? h("p", { class: "sx-muted", style: "font-size:12px" }, "Loading more purchase orders…") : null,
 			st.purchase_orders_has_more && !st.purchase_orders_loading
@@ -738,25 +861,30 @@ export async function newPaymentPage(app, root) {
 	}
 
 	function renderSummary() {
-		const alloc = allocationTotals(st.rows);
+		const alloc = st.kind === "advance" ? allocationTotals(st.purchase_orders.filter((r) => r.selected))
+			: allocationTotals(st.rows);
 		const amount = Number(st.paid_amount) || 0;
 		const c = currency();
 		mount(summary, h("ul", { class: "sx-list-plain" },
 			h("li", {}, h("span", {}, "Payment amount"), h("strong", { class: "sx-num" }, money(amount, c))),
-			h("li", {}, h("span", {}, "Allocated to invoices"), h("span", { class: "sx-num" }, money(alloc, c))),
+			h("li", {}, h("span", {}, st.kind === "advance" ? "Allocated to purchase orders" : "Allocated to invoices"),
+				h("span", { class: "sx-num" }, money(alloc, c))),
 			h("li", {}, h("span", {}, "Unallocated (advance)"), h("span", { class: "sx-num", style: amount - alloc < 0 ? "color:var(--sx-danger)" : null }, money(amount - alloc, c)))),
 			st.kind === "invoice" && alloc > 0 && Math.abs(alloc - amount) > 0.001 ? button("Set amount to allocated total", { size: "sm", variant: "ghost", onClick: () => { st.paid_amount = String(alloc); amountIn.value = String(alloc); renderSummary(); } }) : null);
 	}
 
 	const createBtn = button("Create draft payment", { variant: "primary", icon: "check", onClick: async () => {
-		const errs = validateDraft(st, extraSpecs, ctx.modes_of_payment);
+		const errs = validateDraft(st, extraSpecs, ctx.modes_of_payment, Boolean(favouringNameSpec && favouringNameSpec.required));
 		for (const [k, f] of Object.entries(fields)) f.setError(errs[k] || "");
 		mount(allocErr, errs.allocations || "");
 		if (Object.keys(errs).length) { toast("Check the highlighted fields.", "warning"); return; }
 		setLoading(createBtn, true);
 		const payload = { company: st.company, kind: st.kind, supplier: st.supplier, mode_of_payment: st.mode_of_payment, posting_date: st.posting_date,
 			paid_amount: st.paid_amount, reference_no: st.reference_no || null, reference_date: st.reference_date || null, remarks: st.remarks || null, extra: st.extra,
-			allocations: st.kind === "invoice" ? st.rows.filter((r) => r.selected).map((r) => ({ invoice: r.name, allocated_amount: r.allocated })) : [] };
+			...(favouringNameSpec ? { favouring_name: st.favouring_name || null } : {}),
+			allocations: st.kind === "invoice" ? st.rows.filter((r) => r.selected).map((r) => ({ invoice: r.name, allocated_amount: r.allocated })) : [],
+			purchase_order_allocations: st.kind === "advance" ? st.purchase_orders.filter((r) => r.selected)
+				.map((r) => ({ purchase_order: r.name, allocated_amount: r.allocated })) : [] };
 		const r = await apiPost(APP_API + "create_payment", { data: payload });
 		setLoading(createBtn, false);
 		if (app.handleAuth(r)) return;
@@ -774,7 +902,8 @@ export async function newPaymentPage(app, root) {
 		!ctx.financial_writes_enabled ? h("div", { style: "margin-bottom:16px" }, alertBox("info", "Posting to accounts is disabled on this site.", "Payments can be created and reviewed; approved payments are not posted to the ledger.")) : null,
 		h("div", { class: "sx-grid main-side" },
 			h("div", { style: "display:grid;gap:16px" },
-				panel("Payment", h("div", { class: "sx-form-grid" }, fields.company, fields.supplier, fields.mode_of_payment, fields.posting_date,
+				panel("Payment", h("div", { class: "sx-form-grid" }, fields.company, fields.supplier,
+					favouringNameSpec ? fields.favouring_name : null, fields.mode_of_payment, fields.posting_date,
 					h("div", { class: "sx-field full" }, h("label", {}, "Payment type"), kindHost), fields.paid_amount,
 					fields.reference_no, fields.reference_date, field("Remarks", remarks, { full: true }))),
 				extraFields.length ? panel("Additional details required by your organisation", h("div", { class: "sx-form-grid" }, extraFields)) : null,

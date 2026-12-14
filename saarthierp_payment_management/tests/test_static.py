@@ -16,7 +16,7 @@ APP = PKG  # hooks.py and patches.txt live in the package itself (standalone app
 DOCTYPES = PKG / "saarthierp_payment_management" / "doctype"
 PURE_MODULES = ["constants.py", "config.py", "role_guard.py", "workflow/states.py", "workflow/rules.py",
 	"workflow/errors.py", "workflow/snapshot.py", "workflow/engine.py"]
-ALLOWED_FIELDTYPES = {"Link", "Data", "Select", "Int", "Datetime", "Small Text", "Code", "Section Break", "Column Break"}
+ALLOWED_FIELDTYPES = {"Link", "Data", "Select", "Check", "Int", "Datetime", "Small Text", "Code", "Section Break", "Column Break"}
 KNOWN_LINK_TARGETS = {"Payment Entry", "Company", "User", STATE_DOCTYPE}
 FINANCIAL_NAME = re.compile(r"amount|balance|outstanding|total|party|supplier|currency|rate|gl_|ledger", re.I)
 
@@ -175,7 +175,7 @@ class TestDocTypeDefinitions(unittest.TestCase):
 		for folder in self.FOLDERS:
 			for f in load_doctype(folder)["fields"]:
 				self.assertNotIn(f["fieldtype"], ("Currency", "Float", "Percent"), f["fieldname"])
-				if f["fieldname"] not in ("payment_entry",):
+				if f["fieldname"] not in ("payment_entry", *engine.REVIEW_CHECKPOINT_FIELDS):
 					self.assertIsNone(FINANCIAL_NAME.search(f["fieldname"]), f["fieldname"])
 
 	def test_no_role_can_write(self):

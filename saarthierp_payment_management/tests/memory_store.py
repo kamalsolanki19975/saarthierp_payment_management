@@ -76,6 +76,10 @@ class InMemoryStore:
 		pe = self.pes.get(name)
 		return dict(pe) if pe else None
 
+	def get_payment_reference_doctypes(self, name):
+		return {row.get("reference_doctype") for row in self.pe_docs.get(name, {}).get("references", [])
+			if row.get("reference_doctype")}
+
 	def has_doc_permission(self, user, name, ptype):
 		pe = self.pes.get(name)
 		if not pe or (user, name, ptype) in self.denied:

@@ -108,6 +108,19 @@ class TestFrappeStore(Reset):
 			self.assertFalse(s.has_doc_permission("u@x", bad, "read"))
 		self.assertEqual(frappe.db.calls, [])
 
+	def test_payment_reference_types_are_read_for_mandatory_checkpoints(self):
+		original = frappe.get_all
+		calls = []
+		frappe.get_all = lambda doctype, **kw: calls.append((doctype, kw)) or [
+			{"reference_doctype": "Purchase Invoice"}, {"reference_doctype": "Purchase Order"}]
+		try:
+			result = store.FrappeStore().get_payment_reference_doctypes("PE-1")
+		finally:
+			frappe.get_all = original
+		self.assertEqual(result, {"Purchase Invoice", "Purchase Order"})
+		self.assertEqual(calls[0][0], "Payment Entry Reference")
+		self.assertEqual(calls[0][1]["filters"], {"parent": "PE-1", "parenttype": "Payment Entry"})
+
 	def test_locking_reads_use_for_update(self):
 		s = store.FrappeStore()
 		s.get_payment_entry("PE-1", for_update=True)
@@ -246,6 +259,24 @@ class TestApi(Reset):
 		finally:
 			eng.act = original
 		self.assertEqual((res["error"]["code"], frappe.local.response["http_status_code"]), ("PAYMENT_CHANGED", 409))
+
+	def test_approve_forwards_checkpoints(self):
+		from saarthierp_payment_management.workflow import engine as eng
+		original = eng.act
+		seen = {}
+
+		def fake_act(*args, **kwargs):
+			seen.update(kwargs)
+			return {"ok": True, "workflow": {}}
+
+		eng.act = fake_act
+		checkpoints = {"price_check": True, "costing_check": True, "attachment_check": True}
+		try:
+			res = api.approve("PE-1", 3, idempotency_key="k" * 20, checkpoints=checkpoints)
+		finally:
+			eng.act = original
+		self.assertTrue(res["ok"])
+		self.assertEqual(seen["checkpoints"], checkpoints)
 
 	def test_paging_validated(self):
 		frappe.session.user = "u@x"

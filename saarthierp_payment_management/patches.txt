@@ -4,3 +4,4 @@ saarthierp_payment_management.patches.adopt_existing_doctypes
 
 [post_model_sync]
 saarthierp_payment_management.patches.create_saarthierp_payment_roles
+saarthierp_payment_management.patches.backfill_pending_checkpoints

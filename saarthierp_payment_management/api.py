@@ -84,8 +84,8 @@ def _act(action, payment_entry, expected_version, idempotency_key, comment=None,
 
 
 @frappe.whitelist(methods=["POST"])
-def submit_for_verification(payment_entry, expected_version=0, idempotency_key=None):
-	return _act(S.SUBMIT_FOR_VERIFICATION, payment_entry, expected_version, idempotency_key)
+def submit_for_verification(payment_entry, expected_version=0, idempotency_key=None, checkpoints=None):
+	return _act(S.SUBMIT_FOR_VERIFICATION, payment_entry, expected_version, idempotency_key, checkpoints=checkpoints)
 
 
 @frappe.whitelist(methods=["POST"])
@@ -111,3 +111,8 @@ def reject(payment_entry, expected_version, reason=None, idempotency_key=None):
 @frappe.whitelist(methods=["POST"])
 def retry_submission(payment_entry, expected_version, idempotency_key=None):
 	return _act(S.RETRY_SUBMISSION, payment_entry, expected_version, idempotency_key)
+
+
+@frappe.whitelist(methods=["POST"])
+def update_checkpoints(payment_entry, expected_version, idempotency_key=None, checkpoints=None):
+	return _act(S.UPDATE_CHECKPOINTS, payment_entry, expected_version, idempotency_key, checkpoints=checkpoints)

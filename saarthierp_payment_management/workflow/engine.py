@@ -41,6 +41,7 @@ Concurrency protocol for every user action (Phase 1.2, see PHASE1-2-SECURITY-REV
 import json
 
 from saarthierp_payment_management.constants import (
+	ADMINISTRATOR,
 	AUDIT_DOCTYPE,
 	GUEST,
 	ROLE_APPROVER,
@@ -68,6 +69,10 @@ STATE_FIELDS = (
 REVIEW_CHECKPOINT_FIELDS = (
 	"quality_check", "quantity_check", "price_check", "ledger_check", "no_debit_note_applied",
 	"costing_check", "attachment_check",
+)
+CREATOR_CHECKPOINT_FIELDS = ("price_check", "attachment_check")
+VERIFIER_CHECKPOINT_FIELDS = tuple(
+	field for field in REVIEW_CHECKPOINT_FIELDS if field not in CREATOR_CHECKPOINT_FIELDS
 )
 # Never returned by the API.
 INTERNAL_FIELDS = ("snapshot_hash", "submission_error", "cycle_editors", "last_idempotency_key", "last_request_hash",
@@ -110,7 +115,7 @@ def _authorize_view(store, actor, roles, pe):
 		raise _not_found()
 	if not store.has_doc_permission(actor, pe["name"], "read"):
 		raise _not_found()
-	if roles & REVIEW_ROLES:
+	if actor == ADMINISTRATOR or roles & REVIEW_ROLES:
 		return
 	if ROLE_CREATOR in roles and pe.get("owner") == actor:
 		return
@@ -333,8 +338,12 @@ def cycle_participants(store, state) -> dict:
 	if state.get("verifier"):
 		out["verified"].add(state["verifier"])
 	for ev in store.list_audit(state["payment_entry"], cycle=state["cycle"]):
-		kind = {S.SUBMIT_FOR_VERIFICATION: "submitted", S.VERIFY: "verified", S.EV_PAYMENT_EDITED: "edited"}.get(
-			ev.get("event_type"))
+		kind = {
+			S.SUBMIT_FOR_VERIFICATION: "submitted",
+			S.VERIFY: "verified",
+			S.EV_PAYMENT_EDITED: "edited",
+			S.EV_ADMIN_CHECKPOINT_UPDATE: "edited",
+		}.get(ev.get("event_type"))
 		if kind == "edited" and _detected_by_workflow(ev):
 			continue  # the user whose action detected an out-of-band change did not edit the payment
 		if kind:
@@ -380,7 +389,11 @@ def summary(state, actor=None, roles=frozenset(), participants=None) -> dict:
 	allowed = []
 	if actor:
 		for action, (from_states, role_key, _reason) in S.TRANSITIONS.items():
-			if state["stage"] in from_states and ROLE_BY_KEY[role_key] in roles:
+			if role_key == "administrator":
+				authorized = actor == ADMINISTRATOR
+			else:
+				authorized = ROLE_BY_KEY[role_key] in roles
+			if state["stage"] in from_states and authorized:
 				if role_key == "creator" and actor != state.get("creator"):
 					continue
 				if role_key == "approver" and participants is not None and rules.approver_conflicts(
@@ -491,7 +504,14 @@ def act(store, actor, action, payment_entry, expected_version, idempotency_key, 
 	rhash = rules.request_hash(action, payment_entry, version, comment, reason, checkpoints)
 
 	roles = store.user_roles(actor)
-	if ROLE_BY_KEY[role_key] not in roles:
+	if role_key == "administrator":
+		if actor != ADMINISTRATOR:
+			raise errors.NotPermitted(
+				"Only Administrator can update review checkpoints.",
+				why="This action is reserved for the built-in Administrator account.",
+				action="Sign in as Administrator to update checkpoints.",
+			)
+	elif ROLE_BY_KEY[role_key] not in roles:
 		raise errors.NotPermitted(
 			"You are not allowed to perform this action.",
 			why=f"It requires the {ROLE_BY_KEY[role_key]} role.",
@@ -544,7 +564,7 @@ def act(store, actor, action, payment_entry, expected_version, idempotency_key, 
 		if current_stage not in from_states:
 			raise _invalid_transition(action, current_stage)
 
-		if action in (S.VERIFY, S.APPROVE, S.RETRY_SUBMISSION) and state.get("snapshot_hash") and (
+		if action in (S.VERIFY, S.APPROVE, S.RETRY_SUBMISSION, S.UPDATE_CHECKPOINTS) and state.get("snapshot_hash") and (
 			store.payment_snapshot_hash(payment_entry) != state["snapshot_hash"]):
 			# Backstop for writes that bypass document hooks: never verify/approve a changed payment.
 			_reset(store, state, actor, now, fields=None, cause="payment_changed_outside_workflow_hooks",
@@ -558,12 +578,33 @@ def act(store, actor, action, payment_entry, expected_version, idempotency_key, 
 
 		if role_key == "approver":
 			rules.require_separation(actor, state.get("creator"), cycle_participants(store, state))
-		if action in (S.VERIFY, S.APPROVE):
+		if action in (S.SUBMIT_FOR_VERIFICATION, S.VERIFY, S.APPROVE, S.UPDATE_CHECKPOINTS):
 			required = _required_checkpoints(store, payment_entry)
-			if checkpoints is not None and set(checkpoints) - set(required):
-				raise errors.InvalidInput("The checklist contains checkpoints that do not apply to this payment.")
-			values = checkpoints if action == S.VERIFY else state
-			_require_complete_checkpoints(required, values, action)
+			creator_required = tuple(field for field in required if field in CREATOR_CHECKPOINT_FIELDS)
+			verifier_required = tuple(field for field in required if field in VERIFIER_CHECKPOINT_FIELDS)
+			if action == S.SUBMIT_FOR_VERIFICATION:
+				if checkpoints is not None and set(checkpoints) - set(creator_required):
+					raise errors.InvalidInput("The checklist contains checkpoints the creator cannot set.")
+				_require_complete_checkpoints(creator_required, checkpoints,
+					"Set every applicable creator checkpoint before submitting for verification.")
+			elif action == S.VERIFY:
+				if checkpoints is not None and set(checkpoints) - set(required):
+					raise errors.InvalidInput("The checklist contains checkpoints that do not apply to this payment.")
+				_require_complete_checkpoints(creator_required, state,
+					"Return this payment to its creator to complete the creator checkpoints.")
+				for field in creator_required:
+					if checkpoints is not None and field in checkpoints:
+						was_checked = state.get(field) in (True, 1, "1")
+						if checkpoints[field] != was_checked:
+							raise errors.InvalidInput("The verifier cannot change creator checkpoints.")
+				_require_complete_checkpoints(verifier_required, checkpoints,
+					"Complete every applicable verifier checkpoint before verification.")
+			elif action == S.UPDATE_CHECKPOINTS and set(checkpoints) - set(required):
+				raise errors.InvalidInput("Only applicable checkpoints can be changed by Administrator.")
+			else:
+				if action == S.APPROVE:
+					_require_complete_checkpoints(required, state,
+						"Ask the creator and verifier to complete all applicable checkpoints before approval.")
 		if action == S.RETRY_SUBMISSION and not store.has_doc_permission(actor, payment_entry, "submit"):
 			# P20-W2: permissions are revalidated before any new accounting attempt.
 			raise errors.NotPermitted(
@@ -625,13 +666,29 @@ def _replay_if_known(store, state, key, actor, rhash, payment_entry):
 
 def _check_checkpoints(action, values):
 	if values is None:
+		if action == S.UPDATE_CHECKPOINTS:
+			raise errors.InvalidInput("Administrator must provide the checkpoint changes.")
 		return None
 	if action == S.APPROVE:
 		raise errors.InvalidInput("Review checkpoints are read-only during approval.")
-	if action != S.VERIFY or not isinstance(values, dict):
-		raise errors.InvalidInput("Review checkpoints may only be supplied when verifying.")
+	if action == S.SUBMIT_FOR_VERIFICATION:
+		allowed = CREATOR_CHECKPOINT_FIELDS
+	elif action == S.VERIFY:
+		allowed = REVIEW_CHECKPOINT_FIELDS
+	elif action == S.UPDATE_CHECKPOINTS:
+		allowed = REVIEW_CHECKPOINT_FIELDS
+	else:
+		raise errors.InvalidInput("Review checkpoints may only be supplied by the creator or verifier.")
+	if not isinstance(values, dict):
+		raise errors.InvalidInput("Review checkpoints must be supplied as a checklist.")
+	if action == S.UPDATE_CHECKPOINTS and not values:
+		raise errors.InvalidInput("At least one checkpoint must be supplied.")
 	if set(values) - set(REVIEW_CHECKPOINT_FIELDS):
 		raise errors.InvalidInput("The verification checklist contains an unknown checkpoint.")
+	if set(values) - set(allowed):
+		role = "creator" if action == S.SUBMIT_FOR_VERIFICATION else (
+			"Administrator" if action == S.UPDATE_CHECKPOINTS else "verifier")
+		raise errors.InvalidInput(f"These checkpoints cannot be changed by the {role} at this stage.")
 	checked = {}
 	for field, value in values.items():
 		if isinstance(value, bool):
@@ -647,22 +704,19 @@ def _required_checkpoints(store, payment_entry):
 	reference_types = set(store.get_payment_reference_doctypes(payment_entry) or ())
 	required = set()
 	if "Purchase Invoice" in reference_types:
-		required.update(("quality_check", "quantity_check", "price_check", "ledger_check", "no_debit_note_applied"))
+		required.update(("quality_check", "quantity_check", "price_check", "ledger_check",
+			"no_debit_note_applied", "attachment_check"))
 	if "Purchase Order" in reference_types:
 		required.update(("price_check", "costing_check", "attachment_check"))
 	return tuple(field for field in REVIEW_CHECKPOINT_FIELDS if field in required)
 
 
-def _require_complete_checkpoints(required, values, action):
+def _require_complete_checkpoints(required, values, next_step):
 	values = values or {}
-	if action == S.VERIFY and set(values) - set(required):
-		raise errors.InvalidInput("The checklist contains checkpoints that do not apply to this payment.")
 	if not required:
 		return
 	missing = [field for field in required if values.get(field) not in (True, 1, "1")]
 	if missing:
-		next_step = ("Check all applicable checkpoints before you verify." if action == S.VERIFY
-			else "Ask the verifier to complete all applicable checkpoints before approval.")
 		raise errors.InvalidInput(
 			"All applicable review checkpoints are mandatory.",
 			why="Every applicable checkpoint must be checked before this payment can continue.",
@@ -731,6 +785,8 @@ def _apply(store, action, state, actor, now, comment, reason, payment_entry, pe,
 		state["cycle"] = (state["cycle"] or 0) + 1
 		for f in CYCLE_FIELDS:
 			state[f] = None
+		if checkpoints is not None:
+			state.update(checkpoints)
 		# Anyone other than the creator who changed the draft (last modifier from the LOCKED row, or edits while
 		# Returned) is an editor of this review and may not approve it (OD-4). Editors accumulate until a decision.
 		editors = _editors(state) | ({pe.get("modified_by")} if pe.get("modified_by") else set())
@@ -738,15 +794,31 @@ def _apply(store, action, state, actor, now, comment, reason, payment_entry, pe,
 		state.update(stage=S.PENDING_VERIFICATION, verification_status="Pending", approval_status="Not Started",
 			submission_status="Not Started", submitted_by=actor, last_submitted_on=now, stage_entered_on=now,
 			snapshot_hash=store.payment_snapshot_hash(payment_entry))
-		return [_event(state, action, actor, now, stage, S.PENDING_VERIFICATION)]
+		return [_event(state, action, actor, now, stage, S.PENDING_VERIFICATION,
+			metadata={"checkpoints": checkpoints} if checkpoints is not None else None)]
+	if action == S.UPDATE_CHECKPOINTS:
+		changes = {}
+		for field, value in checkpoints.items():
+			before = state.get(field) in (True, 1, "1")
+			if before == value:
+				continue
+			changes[field] = {"before": before, "after": value}
+			state[field] = value
+		if not changes:
+			raise errors.InvalidInput("The checkpoint values are already up to date.")
+		return [_event(state, S.EV_ADMIN_CHECKPOINT_UPDATE, actor, now, stage, stage,
+			changed_fields=sorted(changes), metadata={"checkpoints": changes})]
 	if action == S.VERIFY:
 		if checkpoints is not None:
-			state.update({field: checkpoints.get(field) for field in REVIEW_CHECKPOINT_FIELDS})
+			state.update({field: value for field, value in checkpoints.items()
+				if field in VERIFIER_CHECKPOINT_FIELDS})
 		state.update(verification_status="Completed", verifier=actor, verified_on=now, verification_comment=comment,
 			approval_status="Pending", stage=S.PENDING_APPROVAL, stage_entered_on=now)
+		verifier_checkpoints = ({field: value for field, value in checkpoints.items()
+			if field in VERIFIER_CHECKPOINT_FIELDS} if checkpoints is not None else None)
 		return [
 			_event(state, action, actor, now, stage, S.VERIFICATION_COMPLETED, comment=comment,
-				metadata={"checkpoints": checkpoints} if checkpoints is not None else None),
+				metadata={"checkpoints": verifier_checkpoints} if verifier_checkpoints is not None else None),
 			_event(state, S.EV_ROUTED_TO_APPROVAL, actor, now, S.VERIFICATION_COMPLETED, S.PENDING_APPROVAL),
 		]
 	if action == S.RETURN:

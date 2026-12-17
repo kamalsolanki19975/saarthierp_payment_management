@@ -42,7 +42,8 @@ RETURN = "return"
 APPROVE = "approve"
 REJECT = "reject"
 RETRY_SUBMISSION = "retry_submission"
-USER_ACTIONS = (SUBMIT_FOR_VERIFICATION, VERIFY, RETURN, APPROVE, REJECT, RETRY_SUBMISSION)
+UPDATE_CHECKPOINTS = "update_checkpoints"
+USER_ACTIONS = (SUBMIT_FOR_VERIFICATION, VERIFY, RETURN, APPROVE, REJECT, RETRY_SUBMISSION, UPDATE_CHECKPOINTS)
 
 # Audit event types (user actions above plus system events).
 EV_ROUTED_TO_APPROVAL = "routed_to_approval"
@@ -56,11 +57,13 @@ EV_CANCELLED = "cancelled"
 EV_COMPANY_CHANGED = "company_changed"  # Phase 1.3: explicit A -> B transition record
 EV_WORKFLOW_CLOSED = "workflow_closed"  # Phase 2.2, P20-W1: payment no longer eligible
 EV_SUBMISSION_CORRECTED = "submission_correction"  # Phase 2.2, P20-W2: completion-only change, approval kept
+EV_CHECKPOINT_BACKFILL = "checkpoint_backfill"  # Existing pending workflows defaulted by one-time migration
+EV_ADMIN_CHECKPOINT_UPDATE = "admin_checkpoint_update"
 EVENT_TYPES = (
 	SUBMIT_FOR_VERIFICATION, VERIFY, EV_ROUTED_TO_APPROVAL, RETURN, APPROVE, REJECT,
 	RETRY_SUBMISSION, EV_SUBMISSION_BLOCKED, EV_SUBMISSION_FAILED, EV_SUBMISSION_SUCCEEDED,
 	EV_PAYMENT_EDITED, EV_WORKFLOW_RESET, EV_SUBMITTED_OUTSIDE, EV_CANCELLED, EV_COMPANY_CHANGED,
-	EV_WORKFLOW_CLOSED, EV_SUBMISSION_CORRECTED,
+	EV_WORKFLOW_CLOSED, EV_SUBMISSION_CORRECTED, EV_CHECKPOINT_BACKFILL, EV_ADMIN_CHECKPOINT_UPDATE,
 )
 
 # action -> (allowed from-states, role key, reason required)
@@ -71,6 +74,7 @@ TRANSITIONS = {
 	APPROVE: ((PENDING_APPROVAL,), "approver", False),
 	REJECT: ((PENDING_APPROVAL,), "approver", True),
 	RETRY_SUBMISSION: ((APPROVED, SUBMISSION_FAILED), "approver", False),
+	UPDATE_CHECKPOINTS: ((PENDING_VERIFICATION, PENDING_APPROVAL), "administrator", False),
 }
 
 VERIFIER_ACTIONS = (VERIFY, RETURN)

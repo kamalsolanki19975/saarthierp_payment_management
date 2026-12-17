@@ -313,48 +313,51 @@ class TestIdempotency(Base):
 		with self.assertRaises(errors.IdempotencyConflict):
 			engine.act(self.store, "v2@x", S.VERIFY, "PE-1", 1, k)
 
-	def test_verify_checkpoints_are_persisted_audited_and_role_filtered(self):
+	def test_creator_checkpoints_are_persisted_audited_and_role_filtered(self):
 		self.store.pe_docs["PE-1"]["references"] = [
 			{"reference_doctype": "Purchase Invoice", "reference_name": "PI-1"},
 		]
-		self.act("creator@x", S.SUBMIT_FOR_VERIFICATION)
+		creator_checkpoints = {"price_check": True, "attachment_check": True}
+		verifier_checkpoints = {"quality_check": True, "quantity_check": True, "ledger_check": True,
+			"no_debit_note_applied": True}
+		self.act("creator@x", S.SUBMIT_FOR_VERIFICATION, checkpoints=creator_checkpoints)
 		creator_view = engine.get_workflow(self.store, "creator@x", "PE-1")
 		self.assertNotIn("quality_check", creator_view)
-
-		checkpoints = {
-			"quality_check": True,
-			"quantity_check": True,
-			"price_check": True,
-			"ledger_check": True,
-			"no_debit_note_applied": True,
-		}
-		self.act("v1@x", S.VERIFY, checkpoints=checkpoints)
+		verifier_view = engine.get_workflow(self.store, "v1@x", "PE-1")
+		self.assertTrue(verifier_view["price_check"])
+		self.assertTrue(verifier_view["attachment_check"])
+		with self.assertRaises(errors.InvalidInput):
+			self.act("v1@x", S.VERIFY, checkpoints={**creator_checkpoints, **verifier_checkpoints,
+				"price_check": False})
+		self.act("v1@x", S.VERIFY, checkpoints={**creator_checkpoints, **verifier_checkpoints})
 		state = self.store.get_state("PE-1")
 		self.assertTrue(state["quality_check"])
+		self.assertTrue(state["attachment_check"])
 		self.assertTrue(state["price_check"])
-		self.assertEqual(json.loads(self.store.list_audit("PE-1")[1]["metadata"])["checkpoints"], checkpoints)
+		submit_event = next(event for event in self.store.list_audit("PE-1")
+			if event["event_type"] == S.SUBMIT_FOR_VERIFICATION)
+		self.assertEqual(json.loads(submit_event["metadata"])["checkpoints"], creator_checkpoints)
+		verify_event = next(event for event in self.store.list_audit("PE-1") if event["event_type"] == S.VERIFY)
+		self.assertEqual(json.loads(verify_event["metadata"])["checkpoints"], verifier_checkpoints)
 		approver_view = engine.get_workflow(self.store, "a1@x", "PE-1")
 		self.assertTrue(approver_view["quality_check"])
 		self.assertTrue(approver_view["price_check"])
 		creator_history = engine.audit_history(self.store, "creator@x", "PE-1")
-		verify_event = next(event for event in creator_history if event["event_type"] == S.VERIFY)
-		self.assertIsNone(verify_event["metadata"])
+		creator_verify_event = next(event for event in creator_history if event["event_type"] == S.VERIFY)
+		self.assertIsNone(creator_verify_event["metadata"])
 
 	def test_checkpoint_values_are_validated_and_included_in_idempotency_hash(self):
 		self.store.pe_docs["PE-1"]["references"] = [
 			{"reference_doctype": "Purchase Invoice", "reference_name": "PI-1"},
 		]
-		self.act("creator@x", S.SUBMIT_FOR_VERIFICATION)
-		with self.assertRaises(errors.InvalidInput):
-			self.act("v1@x", S.VERIFY, checkpoints={"not_a_checkpoint": True})
-
 		k = key()
-		checkpoints = {"quality_check": True, "quantity_check": True, "price_check": True,
-			"ledger_check": True, "no_debit_note_applied": True}
-		self.act("v1@x", S.VERIFY, k=k, checkpoints=checkpoints)
+		checkpoints = {"price_check": True, "attachment_check": True}
+		with self.assertRaises(errors.InvalidInput):
+			self.act("creator@x", S.SUBMIT_FOR_VERIFICATION, checkpoints={"not_a_checkpoint": True})
+		self.act("creator@x", S.SUBMIT_FOR_VERIFICATION, k=k, checkpoints=checkpoints)
 		with self.assertRaises(errors.IdempotencyConflict):
-			engine.act(self.store, "v1@x", S.VERIFY, "PE-1", 1, k,
-				checkpoints={**checkpoints, "quality_check": False})
+			engine.act(self.store, "creator@x", S.SUBMIT_FOR_VERIFICATION, "PE-1", 1, k,
+				checkpoints={**checkpoints, "price_check": False})
 
 	def test_duplicate_reject_requests(self):
 		self.to_pending_approval()
@@ -387,46 +390,102 @@ class TestIdempotency(Base):
 
 
 class TestMandatoryReviewCheckpoints(Base):
-	def test_purchase_invoice_checks_must_all_be_checked_before_verify(self):
+	def test_purchase_invoice_checks_must_all_be_checked_before_submission(self):
 		self.store.pe_docs["PE-1"]["references"] = [
 			{"reference_doctype": "Purchase Invoice", "reference_name": "PI-1"},
 		]
-		self.act("creator@x", S.SUBMIT_FOR_VERIFICATION)
-		partial = {"quality_check": True, "quantity_check": True, "price_check": True,
-			"ledger_check": False, "no_debit_note_applied": True}
+		partial = {"price_check": True, "attachment_check": False}
 		with self.assertRaises(errors.InvalidInput):
-			self.act("v1@x", S.VERIFY, checkpoints=partial)
-		self.assertEqual(self.stage(), S.PENDING_VERIFICATION)
+			self.act("creator@x", S.SUBMIT_FOR_VERIFICATION, checkpoints=partial)
+		self.assertIsNone(self.store.get_state("PE-1"))
 
-		partial["ledger_check"] = True
-		self.act("v1@x", S.VERIFY, checkpoints=partial)
+		partial["attachment_check"] = True
+		self.act("creator@x", S.SUBMIT_FOR_VERIFICATION, checkpoints=partial)
+		self.assertEqual(self.stage(), S.PENDING_VERIFICATION)
+		verifier_partial = {"quality_check": True, "quantity_check": True, "ledger_check": False,
+			"no_debit_note_applied": True}
+		with self.assertRaises(errors.InvalidInput):
+			self.act("v1@x", S.VERIFY, checkpoints=verifier_partial)
+		verifier_partial["ledger_check"] = True
+		self.act("v1@x", S.VERIFY, checkpoints={**partial, **verifier_partial})
 		self.assertEqual(self.stage(), S.PENDING_APPROVAL)
 
-	def test_purchase_order_checks_are_editable_by_verifier_and_read_only_for_approver(self):
+	def test_purchase_order_checks_are_set_by_creator_and_read_only_for_reviewer_actions(self):
 		self.store.pe_docs["PE-1"]["references"] = [
 			{"reference_doctype": "Purchase Order", "reference_name": "PO-1"},
 		]
-		self.act("creator@x", S.SUBMIT_FOR_VERIFICATION)
-		checkpoints = {"price_check": True, "costing_check": True, "attachment_check": True}
-		self.act("v1@x", S.VERIFY, checkpoints=checkpoints)
+		creator_checkpoints = {"price_check": True, "attachment_check": True}
+		self.act("creator@x", S.SUBMIT_FOR_VERIFICATION, checkpoints=creator_checkpoints)
+		with self.assertRaises(errors.InvalidInput):
+			self.act("v1@x", S.VERIFY, checkpoints={**creator_checkpoints, "price_check": False,
+				"costing_check": True})
+		self.act("v1@x", S.VERIFY, checkpoints={**creator_checkpoints, "costing_check": True})
 
 		state = self.store.get_state("PE-1")
-		state["attachment_check"] = False
+		state["costing_check"] = False
 		self.store.save_state(state, False)
 		with self.assertRaises(errors.InvalidInput):
 			self.act("a1@x", S.APPROVE)
 		with self.assertRaises(errors.InvalidInput):
-			self.act("a1@x", S.APPROVE, checkpoints=checkpoints)
-		self.assertFalse(self.store.get_state("PE-1")["attachment_check"])
+			self.act("a1@x", S.APPROVE, checkpoints=creator_checkpoints)
+		self.assertFalse(self.store.get_state("PE-1")["costing_check"])
 
 		state = self.store.get_state("PE-1")
-		state["attachment_check"] = True
+		state["costing_check"] = True
 		self.store.save_state(state, False)
 		self.act("a1@x", S.APPROVE)
 		self.assertEqual(self.stage(), S.APPROVED)
 		self.assertTrue(self.store.get_state("PE-1")["attachment_check"])
 		approval = next(event for event in self.store.list_audit("PE-1") if event["event_type"] == S.APPROVE)
 		self.assertIsNone(approval["metadata"])
+
+	def test_only_administrator_can_update_checkpoints_at_verification_and_approval_stages(self):
+		self.store.pe_docs["PE-1"]["references"] = [
+			{"reference_doctype": "Purchase Invoice", "reference_name": "PI-1"},
+		]
+		self.store.add_user("Administrator", {ROLE_CREATOR, ROLE_VERIFIER, ROLE_APPROVER}, companies=("Company A",))
+		creator_checkpoints = {"price_check": True, "attachment_check": True}
+		verifier_checkpoints = {"quality_check": True, "quantity_check": True, "ledger_check": True,
+			"no_debit_note_applied": True}
+		self.act("creator@x", S.SUBMIT_FOR_VERIFICATION, checkpoints=creator_checkpoints)
+		admin_view = engine.get_workflow(self.store, "Administrator", "PE-1")
+		self.assertIn(S.UPDATE_CHECKPOINTS, admin_view["allowed_actions"])
+		with self.assertRaises(errors.NotPermitted):
+			self.act("a1@x", S.UPDATE_CHECKPOINTS, checkpoints={"price_check": False})
+
+		self.act("Administrator", S.UPDATE_CHECKPOINTS, checkpoints={"price_check": False})
+		self.act("Administrator", S.UPDATE_CHECKPOINTS, checkpoints={"price_check": True, "quality_check": True})
+		self.act("v1@x", S.VERIFY, checkpoints={**creator_checkpoints, **verifier_checkpoints})
+		self.assertEqual(self.stage(), S.PENDING_APPROVAL)
+
+		state = self.store.get_state("PE-1")
+		state["attachment_check"] = False
+		self.store.save_state(state, False)
+		self.act("Administrator", S.UPDATE_CHECKPOINTS, checkpoints={"attachment_check": True})
+		self.assertTrue(self.store.get_state("PE-1")["attachment_check"])
+		admin_events = [event for event in self.store.list_audit("PE-1")
+			if event["event_type"] == S.EV_ADMIN_CHECKPOINT_UPDATE]
+		self.assertEqual(len(admin_events), 3)
+		self.assertEqual(json.loads(admin_events[-1]["metadata"])["checkpoints"]["attachment_check"],
+			{"before": False, "after": True})
+		self.assertEqual(json.loads(admin_events[-1]["changed_fields"]), ["attachment_check"])
+		with self.assertRaises(errors.SeparationOfDuties):
+			self.act("Administrator", S.APPROVE)
+		self.act("a1@x", S.APPROVE)
+		self.assertEqual(self.stage(), S.APPROVED)
+
+	def test_administrator_cannot_update_non_applicable_or_unchanged_checkpoints(self):
+		self.store.pe_docs["PE-1"]["references"] = [
+			{"reference_doctype": "Purchase Order", "reference_name": "PO-1"},
+		]
+		self.store.add_user("Administrator", {ROLE_CREATOR, ROLE_VERIFIER, ROLE_APPROVER}, companies=("Company A",))
+		self.act("creator@x", S.SUBMIT_FOR_VERIFICATION,
+			checkpoints={"price_check": True, "attachment_check": True})
+		with self.assertRaises(errors.InvalidInput):
+			self.act("Administrator", S.UPDATE_CHECKPOINTS, checkpoints={"quality_check": True})
+		with self.assertRaises(errors.InvalidInput):
+			self.act("Administrator", S.UPDATE_CHECKPOINTS, checkpoints={"price_check": True})
+		self.assertEqual(self.store.get_state("PE-1")["version"], 1)
 
 
 class TestReturnsAndRejections(Base):

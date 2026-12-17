@@ -278,6 +278,74 @@ test("actions POST to the real endpoints with CSRF token, expected version and a
 	assert.match(body.idempotency_key, /^[A-Za-z0-9_-]{16,64}$/);
 });
 
+test("creator sets only price and attachment checkpoints for invoice and order payments", async () => {
+	const w = world({
+		[API + "get_portal_context"]: CONTEXT,
+		[API + "get_payment"]: ok({
+			payment: {
+				name: "PE-1",
+				references: [
+					{ reference_doctype: "Purchase Invoice", reference_name: "PI-1" },
+					{ reference_doctype: "Purchase Order", reference_name: "PO-1" },
+				],
+				deductions: [],
+			},
+			workflow: { stage: "Draft", version: 0, allowed_actions: ["submit_for_verification"] },
+			events: [],
+			supplier: null,
+			desk_url: "/desk/payment-entry/PE-1",
+		}),
+		"saarthierp_payment_management.api.submit_for_verification": ok({}),
+	});
+	await w.portal.show_from_route();
+	await w.portal.show_payment("create", "PE-1");
+	const submit = w.page.body.find("button").find((b) => b.textContent === "Submit for verification");
+	submit.listeners.click[0]({ currentTarget: submit });
+	const [, fields, callback] = w.prompts.find((p) => p[0] === "prompt");
+	assert.deepEqual(Array.from(fields, (f) => f.fieldname), ["price_check", "attachment_check"]);
+	await callback(Object.fromEntries(fields.map((f) => [f.fieldname, true])));
+	const post = w.requests.find((r) => r.opts.method === "POST");
+	assert.equal(post.url, "/api/method/saarthierp_payment_management.api.submit_for_verification");
+	assert.deepEqual(JSON.parse(post.opts.body).checkpoints, { price_check: true, attachment_check: true });
+});
+
+test("verifier is prompted only for remaining invoice and order checkpoints", async () => {
+	const w = world({
+		[API + "get_portal_context"]: CONTEXT,
+		[API + "get_payment"]: ok({
+			payment: {
+				name: "PE-1",
+				references: [
+					{ reference_doctype: "Purchase Invoice", reference_name: "PI-1" },
+					{ reference_doctype: "Purchase Order", reference_name: "PO-1" },
+				],
+				deductions: [],
+			},
+			workflow: { stage: "Pending Verification", version: 1, allowed_actions: ["verify"],
+				price_check: true, attachment_check: true },
+			events: [],
+			supplier: null,
+			desk_url: "/desk/payment-entry/PE-1",
+		}),
+		"saarthierp_payment_management.api.verify": ok({}),
+	});
+	await w.portal.show_from_route();
+	await w.portal.show_payment("verification", "PE-1");
+	const btn = w.page.body.find("button").find((b) => b.textContent === "Verify");
+	btn.listeners.click[0]({ currentTarget: btn });
+	const [, fields, callback] = w.prompts.find((p) => p[0] === "prompt");
+	assert.deepEqual(Array.from(fields, (f) => f.fieldname), [
+		"comment", "quality_check", "quantity_check", "ledger_check", "no_debit_note_applied", "costing_check",
+	]);
+	await callback(Object.fromEntries(fields.map((f) => [f.fieldname, f.fieldname === "comment" ? "Verified" : true])));
+	const post = w.requests.find((r) => r.opts.method === "POST");
+	assert.equal(post.url, "/api/method/saarthierp_payment_management.api.verify");
+	assert.deepEqual(JSON.parse(post.opts.body).checkpoints, {
+		price_check: true, attachment_check: true,
+		quality_check: true, quantity_check: true, ledger_check: true, no_debit_note_applied: true, costing_check: true,
+	});
+});
+
 // Final review F-01 (Medium): crypto.randomUUID exists only in secure contexts (HTTPS / localhost). On a plain-HTTP site
 // the old fallback (Date.now() + Math.random()) produced a key containing "." that the server rejects, so every action
 // failed. Every generated key must match the server's format [A-Za-z0-9_-]{16,64} (rules.check_idempotency_key).

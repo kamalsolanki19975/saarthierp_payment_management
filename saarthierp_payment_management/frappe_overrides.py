@@ -90,7 +90,7 @@ def dashboard_chart_get(chart_name=None, chart=None, *args, cmd=None, **kwargs):
 		document_type = parsed.get("document_type") if isinstance(parsed, dict) else None
 	if _protected(document_type):
 		frappe.throw(frappe._("Charts are not available for SaarthiERP workflow records."), frappe.PermissionError)
-	return _dashboard_chart.get(chart_name, chart, *args, **kwargs)
+	return _dashboard_chart.get(chart_name=chart_name, chart=chart, *args, **kwargs)
 
 
 @frappe.whitelist()

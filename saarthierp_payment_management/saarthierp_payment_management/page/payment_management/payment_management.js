@@ -23,6 +23,34 @@ frappe.pages["payment-management"].on_page_show = function (wrapper) {
 const SEPM_API = "saarthierp_payment_management.portal.";
 const SEPM_ACTIONS = "saarthierp_payment_management.api.";
 const SEPM_HOME = "/desk";
+const CREATOR_CHECKPOINTS = new Set(["price_check", "attachment_check"]);
+const CHECKPOINT_LABELS = {
+	quality_check: "Quality Check",
+	quantity_check: "Quantity Check",
+	price_check: "Price Check",
+	ledger_check: "Ledger Check",
+	no_debit_note_applied: "No Debit Note Applied",
+	costing_check: "Costing Check",
+	attachment_check: "Attachment Check",
+};
+
+function paymentCheckpointFields(payment) {
+	const active = new Set();
+	const references = new Set((payment.references || []).map((row) => row.reference_doctype));
+	if (references.has("Purchase Invoice")) {
+		for (const key of ["quality_check", "quantity_check", "price_check", "ledger_check", "no_debit_note_applied", "attachment_check"]) active.add(key);
+	}
+	if (references.has("Purchase Order")) {
+		for (const key of ["price_check", "costing_check", "attachment_check"]) active.add(key);
+	}
+	return Object.entries(CHECKPOINT_LABELS).filter(([key]) => active.has(key));
+}
+
+function checkpointsForAction(action, payment) {
+	const creator = new Set(["price_check", "attachment_check"]);
+	return paymentCheckpointFields(payment).filter(([key]) => action === "submit_for_verification"
+		? creator.has(key) : action === "verify" && !creator.has(key));
+}
 
 class SaarthiPaymentPortal {
 	constructor(page, wrapper) {
@@ -356,7 +384,7 @@ class SaarthiPaymentPortal {
 				])
 			)
 		);
-		this.body.append(this.actions(name, wf));
+		this.body.append(this.actions(name, wf, p));
 		if (r.supplier) {
 			this.body.append(
 				this.el(
@@ -449,7 +477,7 @@ class SaarthiPaymentPortal {
 		);
 	}
 
-	actions(name, wf) {
+	actions(name, wf, payment) {
 		const box = this.el("section", { class: "sepm-section sepm-actions" }, this.el("h3", {}, __("Actions")));
 		const allowed = wf.allowed_actions || [];
 		if (!allowed.length) {
@@ -469,23 +497,43 @@ class SaarthiPaymentPortal {
 			const s = spec[a];
 			if (!s) continue;
 			const cls = "btn btn-sm " + (s.danger ? "btn-danger" : s.primary ? "btn-primary sepm-btn" : "btn-default");
-			row.append(this.el("button", { class: cls, type: "button", on: { click: (e) => this.run_action(a, s, name, wf, e.currentTarget) } }, __(s.label)));
+			row.append(this.el("button", { class: cls, type: "button", on: { click: (e) => this.run_action(a, s, name, wf, e.currentTarget, payment) } }, __(s.label)));
 		}
 		box.append(row);
 		if (allowed.includes("reject")) box.append(this.el("p", { class: "sepm-muted" }, __("A rejected payment cannot be resubmitted; a new Payment Entry is required.")));
 		return box;
 	}
 
-	run_action(action, spec, name, wf, button) {
+	run_action(action, spec, name, wf, button, payment) {
 		const fields = [];
 		if (spec.reason) fields.push({ fieldname: "reason", fieldtype: "Small Text", label: __("Reason"), reqd: 1 });
 		if (spec.comment) fields.push({ fieldname: "comment", fieldtype: "Small Text", label: __("Comment (optional)") });
+		const checkpoints = ["submit_for_verification", "verify"].includes(action)
+			? checkpointsForAction(action, payment) : [];
+		for (const [fieldname, label] of checkpoints) {
+			fields.push({ fieldname, fieldtype: "Check", label: __(label), default: 0 });
+		}
 		const send = async (values) => {
 			button.disabled = true;
 			const key = this.new_key();
 			const args = { payment_entry: name, expected_version: wf.version || 0, idempotency_key: key };
 			if (values && values.reason) args.reason = values.reason;
 			if (values && values.comment) args.comment = values.comment;
+			if (checkpoints.length) {
+				const checkpointValues = Object.fromEntries(checkpoints.map(([fieldname]) =>
+					[fieldname, Boolean(values && values[fieldname])]));
+				if (action === "verify") {
+					const hasPurchaseOrder = (payment.references || []).some((row) =>
+						row.reference_doctype === "Purchase Order");
+					for (const [fieldname] of paymentCheckpointFields(payment)) {
+						if (CREATOR_CHECKPOINTS.has(fieldname)
+							&& (fieldname !== "attachment_check" || hasPurchaseOrder)) {
+							checkpointValues[fieldname] = Boolean(wf[fieldname]);
+						}
+					}
+				}
+				args.checkpoints = checkpointValues;
+			}
 			const r = await this.request(SEPM_ACTIONS + (spec.endpoint || action), args, true);
 			button.disabled = false;
 			if (r.session_ended) return this.render_failure(r);

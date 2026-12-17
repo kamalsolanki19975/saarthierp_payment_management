@@ -388,6 +388,7 @@ export const EVENT_LABELS = {
 	company_changed: "Company changed",
 	workflow_closed: "Review closed (not eligible)",
 	submission_correction: "Bank reference completed after failed posting",
+	admin_checkpoint_update: "Checkpoints updated by Administrator",
 };
 
 export function eventMeta(type) {

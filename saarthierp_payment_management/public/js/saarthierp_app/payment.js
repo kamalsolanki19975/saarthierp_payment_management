@@ -7,6 +7,10 @@ import {
 import { openItemsTables, paidInvoicesTable } from "./pages.js";
 
 const POST_APPROVAL_STAGES = new Set(["Approved", "Submitted", "Accounting Submission Failed"]);
+const CREATOR_CHECKPOINTS = new Set(["price_check", "attachment_check"]);
+const VERIFIER_CHECKPOINTS = new Set([
+	"quality_check", "quantity_check", "ledger_check", "no_debit_note_applied", "costing_check",
+]);
 
 function printViewUrl(name, format, triggerPrint) {
 	const q = new URLSearchParams({ doctype: "Payment Entry", name, format: format || "Standard", no_letterhead: "0" });
@@ -79,6 +83,8 @@ export const ACTIONS = {
 		confirm: "Rejection is final for this Payment Entry. A new Payment Entry is needed to pay again." },
 	retry_submission: { label: "Retry posting to accounts", endpoint: "retry_submission", variant: "primary", icon: "refresh",
 		confirm: "Try posting this approved payment to accounts again. It can never be posted twice." },
+	update_checkpoints: { label: "Save checkpoint changes", endpoint: "update_checkpoints", variant: "primary", icon: "check",
+		confirm: "Save the changed checkpoints? The Administrator change will be recorded in the audit history." },
 };
 
 // Result handling shared by every action. Returns "done" | "unknown" | "failed" | "auth".
@@ -98,7 +104,9 @@ export async function runAction(app, actionId, payment, wf, opts = {}) {
 	const args = { payment_entry: payment, expected_version: wf.version || 0, idempotency_key: newKey() };
 	if (spec.reason) args.reason = answer.reason;
 	if (spec.comment && answer.comment) args.comment = answer.comment;
-	if (["verify", "approve"].includes(actionId) && opts.checkpoints) args.checkpoints = opts.checkpoints;
+	if (["submit_for_verification", "verify", "update_checkpoints"].includes(actionId) && opts.checkpoints) {
+		args.checkpoints = opts.checkpoints;
+	}
 	const r = await apiPost(ACTION_API + spec.endpoint, args);
 	const outcome = actionOutcome(r);
 	if (outcome === "auth") app.handleAuth(r);
@@ -148,51 +156,89 @@ export function renderPayment(app, root, res) {
 	const ppl = res.people || {};
 	const hasReference = (doctype) => (p.references || []).some((r) => r.reference_doctype === doctype);
 	const checkpointKeys = [];
-	if (hasReference("Purchase Invoice")) checkpointKeys.push("quality_check", "quantity_check", "price_check", "ledger_check", "no_debit_note_applied");
+	if (hasReference("Purchase Invoice")) checkpointKeys.push(
+		"quality_check", "quantity_check", "price_check", "ledger_check", "no_debit_note_applied", "attachment_check");
 	if (hasReference("Purchase Order")) checkpointKeys.push("price_check", "costing_check", "attachment_check");
-	const activeCheckpointKeys = [...new Set(checkpointKeys)].filter((key) => Object.hasOwn(wf, key));
 	const allowedActions = wf.allowed_actions || [];
-	const checkpointAction = activeCheckpointKeys.length > 0
-		? ["verify", "approve"].find((action) => allowedActions.includes(action)) || null
-		: null;
-	const checkpointsEditable = checkpointAction === "verify";
+	const creatorCanSetCheckpoints = allowedActions.includes("submit_for_verification");
+	const verifierCanSetCheckpoints = allowedActions.includes("verify");
+	const administratorCanSetCheckpoints = allowedActions.includes("update_checkpoints");
+	const activeCheckpointKeys = [...new Set(checkpointKeys)].filter((key) =>
+		creatorCanSetCheckpoints || verifierCanSetCheckpoints || administratorCanSetCheckpoints || Object.hasOwn(wf, key));
+	const editableCheckpointKeys = new Set(administratorCanSetCheckpoints ? activeCheckpointKeys
+		: creatorCanSetCheckpoints ? CREATOR_CHECKPOINTS
+			: verifierCanSetCheckpoints ? VERIFIER_CHECKPOINTS : []);
+	const creatorCheckpointKeys = activeCheckpointKeys.filter((key) => CREATOR_CHECKPOINTS.has(key));
+	const verifierCheckpointKeys = activeCheckpointKeys.filter((key) => VERIFIER_CHECKPOINTS.has(key));
+	const verifierRequestKeys = activeCheckpointKeys.filter((key) => key !== "attachment_check" || hasReference("Purchase Order"));
 	const checkpointDraft = Object.fromEntries(activeCheckpointKeys.map((key) => [key, Boolean(wf[key])]));
-	const allCheckpointsChecked = () => activeCheckpointKeys.every((key) => checkpointDraft[key] === true);
-	let gatedReviewButton = null;
-	const syncReviewButton = () => {
-		if (!gatedReviewButton) return;
-		const blocked = activeCheckpointKeys.length > 0 && !allCheckpointsChecked();
-		const tip = blocked ? "Check all applicable review checkpoints before continuing." : "";
-		gatedReviewButton.disabled = blocked;
-		gatedReviewButton.setAttribute("aria-disabled", String(blocked));
-		gatedReviewButton.setAttribute("data-tip", tip);
-		gatedReviewButton.setAttribute("title", tip);
+	const allCheckpointsChecked = (keys) => keys.every((key) => checkpointDraft[key] === true);
+	const gatedReviewButtons = new Map();
+	const checkpointRequirements = (action) => {
+		if (action === "submit_for_verification") return creatorCheckpointKeys;
+		if (action === "verify") return [...creatorCheckpointKeys, ...verifierCheckpointKeys];
+		if (action === "approve") return activeCheckpointKeys;
+		return [];
+	};
+	const checkpointMessage = (action) => action === "submit_for_verification"
+		? "Check Price Check and Attachment Check before submitting for verification."
+		: action === "verify" ? "The creator must set Price Check and Attachment Check; complete the remaining checkpoints before verification."
+			: "All applicable checkpoints must be complete before approval.";
+	let checkpointUpdateButton = null;
+	const syncReviewButtons = () => {
+		for (const [action, reviewButton] of gatedReviewButtons) {
+			const blocked = !allCheckpointsChecked(checkpointRequirements(action));
+			const tip = blocked ? checkpointMessage(action) : "";
+			reviewButton.disabled = blocked;
+			reviewButton.setAttribute("aria-disabled", String(blocked));
+			reviewButton.setAttribute("data-tip", tip);
+			reviewButton.setAttribute("title", tip);
+		}
+		if (checkpointUpdateButton) {
+			const changed = activeCheckpointKeys.some((key) => checkpointDraft[key] !== Boolean(wf[key]));
+			checkpointUpdateButton.disabled = !changed;
+			checkpointUpdateButton.setAttribute("aria-disabled", String(!changed));
+			checkpointUpdateButton.setAttribute("data-tip", changed ? "" : "Change at least one checkpoint before saving.");
+			checkpointUpdateButton.setAttribute("title", changed ? "" : "Change at least one checkpoint before saving.");
+		}
 	};
 	const cur = p.paid_from_account_currency;
 	const reload = () => paymentPage(app, root, p.name);
 	const actionBar = h("div", { class: "sx-actions" });
-	const allowed = allowedActions.filter((a) => ACTIONS[a]);
+	const allowed = allowedActions.filter((a) => ACTIONS[a]
+		&& (a !== "update_checkpoints" || activeCheckpointKeys.length > 0));
 	for (const a of allowed) {
 		const spec = ACTIONS[a];
-		const checkpointBlocked = activeCheckpointKeys.length > 0 && ["verify", "approve"].includes(a) && !allCheckpointsChecked();
-		const disabled = (a === "retry_submission" && !res.financial_writes_enabled) || checkpointBlocked;
+		const requiredCheckpoints = checkpointRequirements(a);
+		const checkpointBlocked = requiredCheckpoints.length > 0 && !allCheckpointsChecked(requiredCheckpoints);
+		const checkpointChanges = activeCheckpointKeys.filter((key) => checkpointDraft[key] !== Boolean(wf[key]));
+		const noCheckpointChanges = a === "update_checkpoints" && checkpointChanges.length === 0;
+		const disabled = (a === "retry_submission" && !res.financial_writes_enabled)
+			|| checkpointBlocked || noCheckpointChanges;
 		const tip = a === "retry_submission" && !res.financial_writes_enabled
 			? "Posting to accounts is disabled on this site."
-			: checkpointBlocked ? (a === "approve"
-				? "The verifier must complete all applicable checkpoints before approval."
-				: "Check all applicable review checkpoints before continuing.") : null;
+			: checkpointBlocked ? checkpointMessage(a)
+				: noCheckpointChanges ? "Change at least one checkpoint before saving." : null;
 		const b = button(spec.label, { variant: spec.variant, icon: spec.icon, disabled, tip,
 			onClick: async () => {
 				setLoading(b, true);
+				const checkpointKeysForAction = a === "submit_for_verification" ? creatorCheckpointKeys
+					: a === "verify" ? verifierRequestKeys
+						: a === "update_checkpoints" ? activeCheckpointKeys.filter(
+							(key) => checkpointDraft[key] !== Boolean(wf[key])) : [];
 				const outcome = await runAction(app, a, p.name, wf, {
-					checkpoints: a === "verify" && checkpointsEditable ? checkpointDraft : undefined,
+					checkpoints: checkpointKeysForAction.length
+						? Object.fromEntries(checkpointKeysForAction.map((key) => [key, checkpointDraft[key]]))
+						: undefined,
 				});
 				setLoading(b, false);
 				if (outcome && outcome !== "auth") reload();
 			} });
-		if (a === "verify" || a === "approve") gatedReviewButton = b;
+		if (a === "update_checkpoints") checkpointUpdateButton = b;
+		if (["submit_for_verification", "verify", "approve"].includes(a)) gatedReviewButtons.set(a, b);
 		actionBar.appendChild(b);
 	}
+	syncReviewButtons();
 	const canPrint = POST_APPROVAL_STAGES.has(wf.stage) && res.can_print !== false;
 	if (canPrint) {
 		actionBar.appendChild(button("Print", { icon: "print", variant: "ghost", onClick: () => openPrintPreview(p, res) }));
@@ -391,7 +437,8 @@ export function renderPayment(app, root, res) {
 		toast(`Downloaded ${rows.length} ledger rows.`, "success");
 	}
 	const renderTab = () => {
-		const documentCount = (res.attachments || []).length + (res.purchase_order_attachments || []).length;
+		const documentCount = (res.attachments || []).length + (res.purchase_order_attachments || []).length
+			+ (res.purchase_invoice_attachments || []).length;
 		const tabItems = [["details", "Details"], ["allocation", "Invoices", (p.references || []).length],
 			["supplier", "Supplier"], ["documents", "Documents", documentCount],
 			...(activeCheckpointKeys.length ? [["checklist", "Review checklist"]] : []),
@@ -402,7 +449,7 @@ export function renderPayment(app, root, res) {
 		else if (tab === "supplier") mount(tabBody, supplierTab(app, res, open));
 		else if (tab === "documents") mount(tabBody, documentsTab(res));
 		else if (tab === "checklist") mount(tabBody, checklistTab(activeCheckpointKeys, checkpointDraft,
-			checkpointsEditable, syncReviewButton));
+			editableCheckpointKeys, syncReviewButtons, administratorCanSetCheckpoints));
 		else {
 			const more = nextStart ? button("Show more history", { onClick: async (e) => {
 				const btn = e.currentTarget;
@@ -487,7 +534,7 @@ function supplierTab(app, res, open) {
 		h("div", {}, h("h3", { class: "sx-h3" }, "Previous advances with unallocated balance"), open.advances));
 }
 
-function checklistTab(keys, draft, editable, onChange) {
+function checklistTab(keys, draft, editableKeys, onChange, administratorCanEdit) {
 	const labels = {
 		quality_check: "Quality Check",
 		quantity_check: "Quantity Check",
@@ -497,13 +544,20 @@ function checklistTab(keys, draft, editable, onChange) {
 		costing_check: "Costing Check",
 		attachment_check: "Attachment Check",
 	};
+	const creatorCanEdit = keys.some((key) => CREATOR_CHECKPOINTS.has(key) && editableKeys.has(key));
+	const verifierCanEdit = keys.some((key) => VERIFIER_CHECKPOINTS.has(key) && editableKeys.has(key));
+	const instructions = administratorCanEdit
+		? "Administrator can change any applicable checkpoint during review. Changes are recorded in the audit history."
+		: creatorCanEdit
+		? "Set Price Check and Attachment Check before submitting. The verifier completes the other applicable checkpoints."
+		: verifierCanEdit
+			? "Price Check and Attachment Check were set by the creator and are read-only. Complete the remaining applicable checkpoints."
+			: "All checkpoints are read-only during approval.";
 	return h("div", { style: "display:grid;gap:12px" },
-		h("p", { class: "sx-muted", style: "margin:0" }, editable
-			? "Every applicable checkpoint is mandatory. Check them all before choosing Verify; they become read-only after verification."
-			: "Verification checkpoints are read-only after verification; these are the values saved by the verifier."),
+		h("p", { class: "sx-muted", style: "margin:0" }, instructions),
 		h("div", { style: "display:grid;gap:8px" }, keys.map((key) => h("label", {
 			style: "display:flex;align-items:center;gap:10px;padding:10px 12px;border:1px solid var(--sx-border);border-radius:8px",
-		}, h("input", { type: "checkbox", checked: Boolean(draft[key]), disabled: !editable,
+		}, h("input", { type: "checkbox", checked: Boolean(draft[key]), disabled: !editableKeys.has(key),
 			"aria-label": labels[key], on: { change: (event) => { draft[key] = event.currentTarget.checked; onChange(); } } }),
 		h("span", {}, labels[key])))));
 }
@@ -511,9 +565,10 @@ function checklistTab(keys, draft, editable, onChange) {
 function documentsTab(res) {
 	const groups = [
 		["Payment Entry attachments", res.attachments || []],
+		...groupPurchaseInvoiceFiles(res.purchase_invoice_attachments || []),
 		...groupPurchaseOrderFiles(res.purchase_order_attachments || []),
 	].filter(([, files]) => files.length);
-	if (!groups.length) return emptyState("No supporting documents", "Files attached to the Payment Entry or its Purchase Orders appear here.", null, "file");
+	if (!groups.length) return emptyState("No supporting documents", "Files attached to the Payment Entry, Purchase Invoices, or Purchase Orders appear here.", null, "file");
 	return h("div", { style: "display:grid;gap:18px" }, groups.map(([title, files]) => h("section", { style: "display:grid;gap:8px" },
 		h("h3", { class: "sx-h3", style: "margin:0" }, title),
 		files.map((f) => {
@@ -528,6 +583,16 @@ function documentsTab(res) {
 					: h("iframe", { src: f.file_url, title: f.file_name || "PDF attachment preview", loading: "lazy", style: "width:min(100%,760px);height:520px;margin-top:8px;border:1px solid var(--sx-border)" })) : null,
 			safe ? h("a", { class: "sx-btn sm", href: f.file_url, target: "_blank", rel: "noopener" }, "Open") : null);
 	}))));
+}
+
+function groupPurchaseInvoiceFiles(files) {
+	const invoices = new Map();
+	for (const file of files) {
+		const key = file.purchase_invoice || "Purchase Invoice";
+		if (!invoices.has(key)) invoices.set(key, []);
+		invoices.get(key).push(file);
+	}
+	return [...invoices].map(([invoice, rows]) => [`Purchase Invoice ${invoice} attachments`, rows]);
 }
 
 function groupPurchaseOrderFiles(files) {

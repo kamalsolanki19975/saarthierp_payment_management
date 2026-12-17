@@ -132,9 +132,12 @@ class TestSource(unittest.TestCase):
 	def test_patch_registered(self):
 		lines = [ln.strip() for ln in (APP / "patches.txt").read_text().splitlines()]
 		entry = "saarthierp_payment_management.patches.create_saarthierp_payment_roles"
+		backfill = "saarthierp_payment_management.patches.backfill_pending_checkpoints"
 		self.assertIn(entry, lines)
 		self.assertGreater(lines.index(entry), lines.index("[post_model_sync]"))
-		self.assertTrue(function_exists(entry + ".execute"))
+		self.assertGreater(lines.index(backfill), lines.index(entry))
+		for patch in (entry, backfill):
+			self.assertTrue(function_exists(patch + ".execute"))
 
 
 class TestDocTypeDefinitions(unittest.TestCase):

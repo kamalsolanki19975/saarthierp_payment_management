@@ -395,7 +395,10 @@ def get_payment_workspace(descriptor, roles, payment_entry):
 		order_by="creation asc", limit_page_length=50)]
 	po_names = sorted({r.get("reference_name") for r in pay.get("references") or []
 		if r.get("reference_doctype") == "Purchase Order" and r.get("reference_name")})
+	pi_names = sorted({r.get("reference_name") for r in pay.get("references") or []
+		if r.get("reference_doctype") == "Purchase Invoice" and r.get("reference_name")})
 	po_attachments = []
+	pi_attachments = []
 	if po_names and frappe.has_permission("Purchase Order", "read"):
 		readable_pos = {r["name"] for r in frappe.get_list("Purchase Order",
 			filters={"name": ["in", po_names]}, fields=["name"], limit_page_length=len(po_names))}
@@ -404,13 +407,22 @@ def get_payment_workspace(descriptor, roles, payment_entry):
 				filters={"attached_to_doctype": "Purchase Order", "attached_to_name": ["in", sorted(readable_pos)]},
 				fields=["name", "file_name", "file_url", "is_private", "file_size", "creation", "attached_to_name"],
 				order_by="creation asc", limit_page_length=100)]
+	if pi_names and frappe.has_permission("Purchase Invoice", "read"):
+		readable_pis = {r["name"] for r in frappe.get_list("Purchase Invoice",
+			filters={"name": ["in", pi_names]}, fields=["name"], limit_page_length=len(pi_names))}
+		if readable_pis:
+			pi_attachments = [dict(r, purchase_invoice=r.get("attached_to_name")) for r in frappe.get_all("File",
+				filters={"attached_to_doctype": "Purchase Invoice", "attached_to_name": ["in", sorted(readable_pis)]},
+				fields=["name", "file_name", "file_url", "is_private", "file_size", "creation", "attached_to_name"],
+				order_by="creation asc", limit_page_length=100)]
 	wf = base["workflow"]
 	can_print = wf.get("stage") in POST_APPROVAL_STAGES
 	print_formats = _print_format_options()
 	ids = [wf.get(k) for k in ("creator", "submitted_by", "verifier", "returned_by", "approver", "rejected_by")]
 	ids += [e.get("actor") for e in base.get("events") or []] + [pay.get("owner")]
 	return _clean({**base, "supplier_history": history, "open_items": open_items, "procurement": procurement,
-		"attachments": attachments, "purchase_order_attachments": po_attachments, "people": _people(ids),
+		"attachments": attachments, "purchase_order_attachments": po_attachments,
+		"purchase_invoice_attachments": pi_attachments, "people": _people(ids),
 		"can_print": can_print,
 		"default_print_format": _default_print_format(print_formats),
 		"print_formats": print_formats if can_print else [],

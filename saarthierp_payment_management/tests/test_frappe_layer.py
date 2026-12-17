@@ -5,8 +5,10 @@ savepoint and callback handling, duplicate key mapping), doc_hooks, the API (HTT
 """
 
 import importlib.util
+import json
 import sys
 import unittest
+from contextlib import contextmanager
 
 from saarthierp_payment_management import tests  # noqa: F401
 
@@ -19,6 +21,7 @@ from saarthierp_payment_management.saarthierp_payment_management.doctype.saarthi
 	SaarthiERPPaymentWorkflowState,
 )
 from saarthierp_payment_management import api, doc_hooks  # noqa: E402
+from saarthierp_payment_management.patches import backfill_pending_checkpoints  # noqa: E402
 from saarthierp_payment_management.workflow import errors, store  # noqa: E402
 
 
@@ -70,6 +73,61 @@ class TestAuditLogAppendOnly(Reset):
 		except RuntimeError:
 			pass
 		self.assertFalse(store.writer_active())
+
+
+class TestPendingCheckpointBackfill(unittest.TestCase):
+	def test_backfills_only_applicable_fields_on_existing_pending_records_and_audits_changes(self):
+		class BackfillStore:
+			def __init__(self):
+				self.states = {
+					"PE-PI": {"payment_entry": "PE-PI", "stage": "Pending Verification", "version": 1,
+						"company": "A", "cycle": 1, "quality_check": False, "quantity_check": None,
+						"price_check": True, "ledger_check": False, "no_debit_note_applied": None,
+						"attachment_check": False},
+					"PE-PO": {"payment_entry": "PE-PO", "stage": "Pending Approval", "version": 4,
+						"company": "A", "cycle": 2, "price_check": True, "costing_check": None,
+						"attachment_check": True},
+					"PE-DRAFT": {"payment_entry": "PE-DRAFT", "stage": "Draft", "version": 0,
+						"company": "A", "cycle": 0, "price_check": False, "attachment_check": False},
+				}
+				self.references = {"PE-PI": {"Purchase Invoice"}, "PE-PO": {"Purchase Order"},
+					"PE-DRAFT": {"Purchase Invoice"}}
+				self.audit = []
+
+			@contextmanager
+			def transaction(self):
+				yield
+
+			def get_state(self, name, for_update=False):
+				return self.states.get(name)
+
+			def get_payment_reference_doctypes(self, name):
+				return self.references[name]
+
+			def now(self):
+				return "2026-12-14 12:00:00"
+
+			def save_state(self, state, is_new):
+				self.states[state["payment_entry"]] = dict(state)
+
+			def insert_audit(self, event):
+				self.audit.append(event)
+
+		fake = BackfillStore()
+		updated = backfill_pending_checkpoints._backfill_states(fake, ["PE-PI", "PE-PO", "PE-DRAFT"], "Administrator")
+
+		self.assertEqual(updated, 2)
+		self.assertTrue(all(fake.states["PE-PI"][field] for field in (
+			"quality_check", "quantity_check", "price_check", "ledger_check", "no_debit_note_applied",
+			"attachment_check")))
+		self.assertEqual(fake.states["PE-PI"]["version"], 2)
+		self.assertTrue(fake.states["PE-PO"]["costing_check"])
+		self.assertEqual(fake.states["PE-PO"]["version"], 5)
+		self.assertFalse(fake.states["PE-DRAFT"]["price_check"])
+		self.assertEqual([event["event_type"] for event in fake.audit],
+			["checkpoint_backfill", "checkpoint_backfill"])
+		self.assertEqual(json.loads(fake.audit[0]["metadata"])["checkpoints"]["attachment_check"],
+			{"before": False, "after": True})
 
 
 class TestWorkflowStateProtected(Reset):
@@ -260,7 +318,7 @@ class TestApi(Reset):
 			eng.act = original
 		self.assertEqual((res["error"]["code"], frappe.local.response["http_status_code"]), ("PAYMENT_CHANGED", 409))
 
-	def test_approve_forwards_checkpoints(self):
+	def test_creator_submission_forwards_checkpoints(self):
 		from saarthierp_payment_management.workflow import engine as eng
 		original = eng.act
 		seen = {}
@@ -270,9 +328,9 @@ class TestApi(Reset):
 			return {"ok": True, "workflow": {}}
 
 		eng.act = fake_act
-		checkpoints = {"price_check": True, "costing_check": True, "attachment_check": True}
+		checkpoints = {"price_check": True, "attachment_check": True}
 		try:
-			res = api.approve("PE-1", 3, idempotency_key="k" * 20, checkpoints=checkpoints)
+			res = api.submit_for_verification("PE-1", 3, idempotency_key="k" * 20, checkpoints=checkpoints)
 		finally:
 			eng.act = original
 		self.assertTrue(res["ok"])

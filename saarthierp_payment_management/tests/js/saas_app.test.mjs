@@ -286,6 +286,22 @@ test("payment workspace renders the server's allowed actions only", async () => 
 	assert.match(root.textContent, /PO-7/);
 });
 
+test("purchase invoice attachments are available in documents with the shared PDF preview", async () => {
+	const workspace = WORKSPACE();
+	workspace.body.message.purchase_invoice_attachments = [{
+		name: "FILE-PI-1", file_name: "invoice.pdf", file_url: "/private/files/invoice.pdf",
+		is_private: 1, creation: "2026-11-18 10:00:00", purchase_invoice: "PI-1",
+	}];
+	const { document } = setup((m) => m === API + "get_payment_workspace" ? workspace : ok({}));
+	const { app, root } = fakeApp(document);
+	await pay.paymentPage(app, root, "PE-1");
+	assert.ok(root.byText("Documents 1", "button"));
+	root.byText("Documents 1", "button").click();
+	assert.match(root.textContent, /Purchase Invoice PI-1 attachments/);
+	assert.ok(root.byText("Preview", "summary"));
+	assert.ok(root.querySelector("iframe"));
+});
+
 test("payment detail displays the saved favouring name beside the supplier", async () => {
 	const workspace = WORKSPACE();
 	workspace.body.message.payment.favouring_name = "IIGM PAYMENTS";
@@ -438,41 +454,107 @@ test("actions send expected version + fresh key; a lost response shows 'Result n
 	assert.equal(await pay.runAction(app, "reject", "PE-1", { version: 7 }, { confirm: async () => null }), null); // cancelled: nothing sent
 });
 
-test("verification sends the editable checkpoint values with its action", async () => {
-	const { document, fetch } = setup((m) => (m === ACT + "verify" ? ok({}) : null));
+test("creator submission sends the editable checkpoint values with its action", async () => {
+	const { document, fetch } = setup((m) => (m === ACT + "submit_for_verification" ? ok({}) : null));
 	const { app } = fakeApp(document);
 	const checkpoints = { quality_check: true, quantity_check: false, price_check: true };
-	const outcome = await pay.runAction(app, "verify", "PE-1", { version: 3 }, {
+	const outcome = await pay.runAction(app, "submit_for_verification", "PE-1", { version: 3 }, {
 		confirm: async () => ({}), checkpoints,
 	});
 	assert.equal(outcome, "done");
 	assert.deepEqual(fetch.calls.at(-1).body.checkpoints, checkpoints);
 });
 
-test("payment invoice cannot be verified until every applicable checkpoint is checked", async () => {
-	const workflow = { stage: "Pending Verification", version: 4, allowed_actions: ["verify"],
-		quality_check: false, quantity_check: false, price_check: false, ledger_check: false, no_debit_note_applied: false };
+test("creator edits only price and attachment checkpoints before submitting", async () => {
+	const workflow = { stage: "Draft", version: 0, allowed_actions: ["submit_for_verification"] };
 	const { document, fetch } = setup((m) => m === API + "get_payment_workspace" ? WORKSPACE(workflow)
-		: m === ACT + "verify" ? ok({}) : ok({}));
+		: m === ACT + "submit_for_verification" ? ok({}) : ok({}));
 	const { app, root } = fakeApp(document);
 	await pay.paymentPage(app, root, "PE-1");
 
-	const verify = root.byText("Verify and forward", "button");
-	assert.equal(verify.disabled, true);
+	const submit = root.byText("Submit for verification", "button");
+	assert.equal(submit.disabled, true);
 	root.byText("Review checklist", "button").click();
-	for (const label of ["Quality Check", "Quantity Check", "Price Check", "Ledger Check", "No Debit Note Applied"]) {
+	assert.match(root.textContent, /Set Price Check and Attachment Check before submitting/);
+	for (const label of ["Price Check", "Attachment Check"]) {
 		const checkbox = root.querySelectorAll("input").find((input) => input.getAttribute("aria-label") === label);
 		assert.ok(checkbox, `${label} is shown`);
+		assert.equal(checkbox.disabled, false);
 		checkbox.checked = true;
 		checkbox.dispatch("change");
 	}
-	assert.equal(verify.disabled, false);
-	verify.click();
+	for (const label of ["Quality Check", "Quantity Check", "Ledger Check", "No Debit Note Applied"]) {
+		const checkbox = root.querySelectorAll("input").find((input) => input.getAttribute("aria-label") === label);
+		assert.ok(checkbox, `${label} is shown`);
+		assert.equal(checkbox.disabled, true);
+	}
+	assert.equal(submit.disabled, false);
+	submit.click();
+	document.body.querySelectorAll("button").filter((button) => button.textContent === "Submit for verification").at(-1).click();
+	await flush();
+	const request = fetch.calls.find((call) => call.method === ACT + "submit_for_verification");
+	assert.deepEqual(request.body.checkpoints, { price_check: true, attachment_check: true });
+});
+
+test("verifier edits remaining checkpoints while creator-set checkpoints stay read-only", async () => {
+	const workflow = { stage: "Pending Verification", version: 4, allowed_actions: ["verify"],
+		quality_check: false, quantity_check: false, price_check: true, ledger_check: false, no_debit_note_applied: false,
+		attachment_check: true };
+	const workspace = WORKSPACE(workflow);
+	const { document, fetch } = setup((m) => m === API + "get_payment_workspace" ? workspace
+		: m === ACT + "verify" ? ok({}) : ok({}));
+	const { app, root } = fakeApp(document);
+	await pay.paymentPage(app, root, "PE-1");
+	root.byText("Review checklist", "button").click();
+	assert.match(root.textContent, /Price Check and Attachment Check were set by the creator and are read-only/);
+	for (const label of ["Price Check", "Attachment Check"]) {
+		const checkbox = root.querySelectorAll("input").find((input) => input.getAttribute("aria-label") === label);
+		assert.ok(checkbox, `${label} is shown`);
+		assert.equal(checkbox.checked, true);
+		assert.equal(checkbox.disabled, true);
+	}
+	for (const label of ["Quality Check", "Quantity Check", "Ledger Check", "No Debit Note Applied"]) {
+		const checkbox = root.querySelectorAll("input").find((input) => input.getAttribute("aria-label") === label);
+		assert.ok(checkbox, `${label} is shown`);
+		assert.equal(checkbox.disabled, false);
+		checkbox.checked = true;
+		checkbox.dispatch("change");
+	}
+	root.byText("Verify and forward", "button").click();
 	document.body.querySelectorAll("button").filter((button) => button.textContent === "Verify and forward").at(-1).click();
 	await flush();
 	const request = fetch.calls.find((call) => call.method === ACT + "verify");
 	assert.deepEqual(request.body.checkpoints, {
-		quality_check: true, quantity_check: true, price_check: true, ledger_check: true, no_debit_note_applied: true,
+		quality_check: true, quantity_check: true, price_check: true, ledger_check: true,
+		no_debit_note_applied: true,
+	});
+});
+
+test("PO verifier sends checked creator checkpoints as read-only confirmations", async () => {
+	const workflow = { stage: "Pending Verification", version: 2, allowed_actions: ["verify"],
+		price_check: true, attachment_check: true, costing_check: false };
+	const workspace = WORKSPACE(workflow);
+	workspace.body.message.payment.references = [
+		{ reference_doctype: "Purchase Order", reference_name: "PO-1" },
+	];
+	const { document, fetch } = setup((m) => m === API + "get_payment_workspace" ? workspace
+		: m === ACT + "verify" ? ok({}) : ok({}));
+	const { app, root } = fakeApp(document);
+	await pay.paymentPage(app, root, "PE-1");
+	root.byText("Review checklist", "button").click();
+	assert.equal(root.querySelectorAll("input").find((input) => input.getAttribute("aria-label") === "Price Check").disabled, true);
+	assert.equal(root.querySelectorAll("input").find((input) => input.getAttribute("aria-label") === "Attachment Check").disabled, true);
+	const costing = root.querySelectorAll("input").find((input) => input.getAttribute("aria-label") === "Costing Check");
+	assert.ok(costing);
+	assert.equal(costing.disabled, false);
+	costing.checked = true;
+	costing.dispatch("change");
+	root.byText("Verify and forward", "button").click();
+	document.body.querySelectorAll("button").filter((button) => button.textContent === "Verify and forward").at(-1).click();
+	await flush();
+	const request = fetch.calls.find((call) => call.method === ACT + "verify");
+	assert.deepEqual(request.body.checkpoints, {
+		price_check: true, costing_check: true, attachment_check: true,
 	});
 });
 
@@ -488,7 +570,7 @@ test("approver sees verified checkpoints read-only and approves without changing
 	const approve = root.byText("Approve", "button");
 	assert.equal(approve.disabled, false);
 	root.byText("Review checklist", "button").click();
-	assert.match(root.textContent, /read-only after verification/);
+	assert.match(root.textContent, /All checkpoints are read-only during approval/);
 	for (const label of ["Price Check", "Costing Check", "Attachment Check"]) {
 		const checkbox = root.querySelectorAll("input").find((input) => input.getAttribute("aria-label") === label);
 		assert.ok(checkbox, `${label} is shown`);
@@ -500,6 +582,32 @@ test("approver sees verified checkpoints read-only and approves without changing
 	await flush();
 	const request = fetch.calls.find((call) => call.method === ACT + "approve");
 	assert.equal(Object.hasOwn(request.body, "checkpoints"), false);
+});
+
+test("Administrator can change any review checkpoint and submits only the changed value", async () => {
+	const workflow = { stage: "Pending Approval", version: 7, allowed_actions: ["update_checkpoints", "approve"],
+		quality_check: true, quantity_check: true, price_check: true, ledger_check: true,
+		no_debit_note_applied: true, attachment_check: false };
+	const workspace = WORKSPACE(workflow);
+	const { document, fetch } = setup((m) => m === API + "get_payment_workspace" ? workspace
+		: m === ACT + "update_checkpoints" ? ok({}) : ok({}));
+	const { app, root } = fakeApp(document);
+	await pay.paymentPage(app, root, "PE-1");
+	root.byText("Review checklist", "button").click();
+	assert.match(root.textContent, /Administrator can change any applicable checkpoint/);
+	const attachment = root.querySelectorAll("input").find((input) => input.getAttribute("aria-label") === "Attachment Check");
+	assert.ok(attachment);
+	assert.equal(attachment.disabled, false);
+	const save = root.byText("Save checkpoint changes", "button");
+	assert.equal(save.disabled, true);
+	attachment.checked = true;
+	attachment.dispatch("change");
+	assert.equal(save.disabled, false);
+	save.click();
+	document.body.querySelectorAll("button").filter((button) => button.textContent === "Save checkpoint changes").at(-1).click();
+	await flush();
+	const request = fetch.calls.find((call) => call.method === ACT + "update_checkpoints");
+	assert.deepEqual(request.body.checkpoints, { attachment_check: true });
 });
 
 test("draft validation and allocation totals", () => {

@@ -89,9 +89,11 @@ class TestAppMetadata(unittest.TestCase):
 		pre, post = lines.index("[pre_model_sync]"), lines.index("[post_model_sync]")
 		adopt = "saarthierp_payment_management.patches.adopt_existing_doctypes"
 		roles = "saarthierp_payment_management.patches.create_saarthierp_payment_roles"
+		backfill = "saarthierp_payment_management.patches.backfill_pending_checkpoints"
 		self.assertTrue(pre < lines.index(adopt) < post)
 		self.assertGreater(lines.index(roles), post)
-		for entry in (adopt, roles):
+		self.assertGreater(lines.index(backfill), lines.index(roles))
+		for entry in (adopt, roles, backfill):
 			self.assertTrue(resolve(entry + ".execute"), entry)
 
 	def test_doctypes_owned_by_module(self):

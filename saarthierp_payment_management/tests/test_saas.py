@@ -915,38 +915,48 @@ class TestPrintFormatAndPaidInvoiceAging(SaasWorld):
 			self.assertEqual(res["can_print"], expected, stage)
 			self.assertEqual(res["default_print_format"], "Standard")
 
-	def test_purchase_order_files_are_limited_to_readable_references(self):
+	def test_invoice_and_order_files_are_limited_to_readable_references(self):
 		from saarthierp_payment_management import portal
 
 		self.as_user("verifier@example.invalid")
 		self.p.set(saas_api.saas_query, "page", lambda *a, **k: ([], 0))
 		self.p.set(saas_api, "_open_items", lambda *a: {"invoices": [], "advances": []})
 		self.p.set(saas_api, "_procurement", lambda *a: [])
-		self.p.set(frappe, "has_permission", lambda doctype, ptype: doctype == "Purchase Order" and ptype == "read")
+		self.p.set(frappe, "has_permission", lambda doctype, ptype: doctype in ("Purchase Order", "Purchase Invoice")
+			and ptype == "read")
 		self.p.set(portal, "get_payment", lambda _name: {"ok": True,
 			"payment": {"name": "PE-1", "party": "SUP-1", "company": "A", "owner": "c@x",
 				"references": [{"reference_doctype": "Purchase Order", "reference_name": "PO-1"},
-					{"reference_doctype": "Purchase Order", "reference_name": "PO-2"}]},
+					{"reference_doctype": "Purchase Order", "reference_name": "PO-2"},
+					{"reference_doctype": "Purchase Invoice", "reference_name": "PI-1"},
+					{"reference_doctype": "Purchase Invoice", "reference_name": "PI-2"}]},
 			"workflow": {"stage": "Pending Verification"}, "events": []})
-		po_queries = []
-		self.p.set(frappe, "get_list", lambda doctype, **kw: po_queries.append((doctype, kw)) or
-			([{"name": "PO-1"}] if doctype == "Purchase Order" else []))
+		document_queries = []
+		self.p.set(frappe, "get_list", lambda doctype, **kw: document_queries.append((doctype, kw)) or
+			([{"name": "PO-1" if doctype == "Purchase Order" else "PI-1"}]
+				if doctype in ("Purchase Order", "Purchase Invoice") else []))
 
 		def get_all(doctype, **kw):
 			if doctype == "Print Format":
 				return []
-			if doctype == "File" and kw["filters"]["attached_to_doctype"] == "Purchase Order":
-				self.assertEqual(kw["filters"]["attached_to_name"], ["in", ["PO-1"]])
-				return [{"name": "FILE-1", "file_name": "po.pdf", "file_url": "/private/files/po.pdf",
-					"attached_to_name": "PO-1"}]
+			if doctype == "File" and kw["filters"]["attached_to_doctype"] in ("Purchase Order", "Purchase Invoice"):
+				doc = kw["filters"]["attached_to_doctype"]
+				doc_name = "PO-1" if doc == "Purchase Order" else "PI-1"
+				self.assertEqual(kw["filters"]["attached_to_name"], ["in", [doc_name]])
+				return [{"name": f"FILE-{doc}", "file_name": f"{doc}.pdf", "file_url": f"/private/files/{doc}.pdf",
+					"attached_to_name": doc_name}]
 			return []
 		self.p.set(frappe, "get_all", get_all)
 
 		result = saas_api.get_payment_workspace("PE-1")
-		self.assertEqual(po_queries[0][1]["filters"]["name"], ["in", ["PO-1", "PO-2"]])
+		self.assertEqual(document_queries[0][1]["filters"]["name"], ["in", ["PO-1", "PO-2"]])
+		self.assertEqual(document_queries[1][1]["filters"]["name"], ["in", ["PI-1", "PI-2"]])
 		self.assertEqual(result["purchase_order_attachments"][0]["purchase_order"], "PO-1")
-		self.assertEqual([f["name"] for f in result["purchase_order_attachments"]], ["FILE-1"])
+		self.assertEqual([f["name"] for f in result["purchase_order_attachments"]], ["FILE-Purchase Order"])
+		self.assertEqual(result["purchase_invoice_attachments"][0]["purchase_invoice"], "PI-1")
+		self.assertEqual([f["name"] for f in result["purchase_invoice_attachments"]], ["FILE-Purchase Invoice"])
 		self.p.set(frappe, "has_permission", lambda *_a, **_kw: False)
 		without_po_read = saas_api.get_payment_workspace("PE-1")
 		self.assertEqual(without_po_read["purchase_order_attachments"], [])
-		self.assertEqual(len(po_queries), 1)
+		self.assertEqual(without_po_read["purchase_invoice_attachments"], [])
+		self.assertEqual(len(document_queries), 2)
